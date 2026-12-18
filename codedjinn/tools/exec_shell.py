@@ -1,5 +1,6 @@
 """Simple shell command execution without framework overhead."""
 
+import codecs
 import fcntl
 import os
 import re
@@ -175,55 +176,38 @@ def _execute_with_streaming(args, shell: bool, cwd: Optional[Path]) -> Tuple[int
     flags = fcntl.fcntl(fd, fcntl.F_GETFL)
     fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
 
-    # Capture output while streaming to terminal
+    # Capture output while streaming to terminal. The incremental decoder keeps
+    # multi-byte characters intact across chunk boundaries.
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
     output_chunks = []
 
-    # Read chunks until process exits
+    def emit(text: str) -> None:
+        if text:
+            print(text, end='')
+            sys.stdout.flush()
+            output_chunks.append(text)
+
     while True:
-        # Check if process has exited
-        exit_code = process.poll()
+        # Sample exit status BEFORE reading: anything the process wrote before
+        # exiting is already in the pipe, so an empty read after exit means drained.
+        exited = process.poll() is not None
 
         try:
-            # Try to read available data (non-blocking)
-            chunk = os.read(fd, 4096)  # Read up to 4KB at a time
-
-            if chunk:
-                # Decode and display immediately
-                text = chunk.decode('utf-8', errors='replace')
-                print(text, end='')
-                sys.stdout.flush()
-                output_chunks.append(text)
+            chunk = os.read(fd, 4096)
         except BlockingIOError:
-            # No data available right now
-            pass
-        except OSError:
-            # Stream closed or error
-            break
-
-        # If process exited and no more data, we're done
-        if exit_code is not None:
-            # Small delay to catch any final output
+            if exited:
+                break
             time.sleep(0.01)
-
-            # Try one more read for any remaining data
-            try:
-                chunk = os.read(fd, 4096)
-                if chunk:
-                    text = chunk.decode('utf-8', errors='replace')
-                    print(text, end='')
-                    sys.stdout.flush()
-                    output_chunks.append(text)
-            except (BlockingIOError, OSError):
-                pass
-
+            continue
+        except OSError:
             break
 
-        # Small delay to avoid busy-waiting and reduce CPU usage
-        time.sleep(0.01)
+        if not chunk:  # EOF: all writers closed the pipe
+            break
+        emit(decoder.decode(chunk))
 
-    # Final wait to ensure process is fully terminated
-    if exit_code is None:
-        exit_code = process.wait()
+    emit(decoder.decode(b'', final=True))
+    exit_code = process.wait()
 
     return exit_code, ''.join(output_chunks)
 
