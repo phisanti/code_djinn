@@ -80,25 +80,21 @@ class TestPathTraversalPrevention:
         else:
             assert len(result) > 0
     
-    def test_allow_home_directory_paths(self):
-        """Test that home directory paths are allowed."""
-        executor = AskToolExecutor()
-        # Create temp file in home
+    def test_deny_home_directory_paths(self, tmp_path):
+        """Files in $HOME outside the cwd tree are not readable."""
+        executor = AskToolExecutor(cwd=str(tmp_path))
         home = Path.home()
         temp_file = home / ".test_codedjinn_temp.txt"
-        
+
         try:
             temp_file.write_text("test content")
-            result = executor.execute_read_file(f"~/.test_codedjinn_temp.txt")
-            
-            if "Error" in result:
-                # Permission or other issue, not traversal
-                assert "outside" not in result.lower()
-            else:
-                assert "test content" in result
+            result = executor.execute_read_file("~/.test_codedjinn_temp.txt")
         finally:
             temp_file.unlink(missing_ok=True)
-    
+
+        assert "Error" in result
+        assert "test content" not in result
+
     def test_reject_absolute_root_path(self):
         """Test rejection of /."""
         executor = AskToolExecutor(cwd=os.getcwd())
@@ -206,13 +202,13 @@ class TestMissingFileHandling:
         assert "Error" in result
         assert "not found" in result.lower()
     
-    def test_nonexistent_file_in_home(self):
-        """Test reading nonexistent file in home."""
-        executor = AskToolExecutor()
+    def test_nonexistent_file_in_home_is_denied(self, tmp_path):
+        """Home paths outside cwd are denied before existence is checked."""
+        executor = AskToolExecutor(cwd=str(tmp_path))
         result = executor.execute_read_file("~/.does_not_exist_codedjinn.txt")
         
         assert "Error" in result
-        assert "not found" in result.lower()
+        assert "not found" not in result.lower()
     
     def test_nonexistent_nested_path(self):
         """Test reading nonexistent nested path."""
@@ -413,17 +409,11 @@ class TestPathValidation:
     
     def test_home_expansion(self):
         """Test that ~ is properly expanded."""
-        executor = AskToolExecutor()
+        executor = AskToolExecutor(cwd="/Users/santiago/projects/code_djinn")
         
-        # These should all be considered safe (within home)
-        safe_paths = [
-            "~/test.txt",
-            "~/.config/file.txt",
-        ]
-        
-        for path in safe_paths:
-            is_safe = executor.is_path_safe(path)
-            assert is_safe is True
+        # ~ expands to $HOME, which lies outside the cwd tree
+        for path in ["~/test.txt", "~/.config/file.txt"]:
+            assert executor.is_path_safe(path) is False
 
 
 class TestErrorMessageQuality:

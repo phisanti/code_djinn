@@ -14,6 +14,10 @@ from unittest.mock import Mock, patch
 from datetime import datetime
 
 from codedjinn.core.session import Session, CommandExchange
+from codedjinn.context.agent_prompts import (
+    build_ask_step_prompt,
+    format_conversation_history_xml,
+)
 from codedjinn.providers.mistral import MistralAgent
 
 
@@ -170,22 +174,19 @@ class TestConversationHistoryFormatting:
     
     def test_format_conversation_history_xml_empty(self):
         """Test formatting empty conversation history."""
-        agent = MistralAgent(api_key="test-key")
-        result = agent._format_conversation_history_xml([])
+        result = format_conversation_history_xml([])
         
         assert result == ""
     
     def test_format_conversation_history_xml_single(self):
         """Test formatting single conversation exchange."""
-        agent = MistralAgent(api_key="test-key")
-        
         history = [{
             'command': 'ls -la',
             'output': 'file1.txt\nfile2.txt',
             'exit_code': 0
         }]
         
-        result = agent._format_conversation_history_xml(history)
+        result = format_conversation_history_xml(history)
         
         assert "<conversation_history>" in result
         assert "<exchange number=\"1\">" in result
@@ -196,15 +197,13 @@ class TestConversationHistoryFormatting:
     
     def test_format_conversation_history_xml_multiple(self):
         """Test formatting multiple conversation exchanges."""
-        agent = MistralAgent(api_key="test-key")
-        
         history = [
             {'command': 'cmd1', 'output': 'output1', 'exit_code': 0},
             {'command': 'cmd2', 'output': 'output2', 'exit_code': 1},
             {'command': 'cmd3', 'output': 'output3', 'exit_code': 0}
         ]
         
-        result = agent._format_conversation_history_xml(history)
+        result = format_conversation_history_xml(history)
         
         assert result.count("<exchange number=") == 3
         assert "cmd1" in result
@@ -214,21 +213,20 @@ class TestConversationHistoryFormatting:
     
     def test_format_conversation_history_xml_escapes_content(self):
         """Test that special characters are escaped in conversation history."""
-        agent = MistralAgent(api_key="test-key")
-        
         history = [{
             'command': 'echo "<test>"',
             'output': 'Output with & symbols and <tags>',
             'exit_code': 0
         }]
         
-        result = agent._format_conversation_history_xml(history)
+        result = format_conversation_history_xml(history)
         
         # Should contain escaped content (handled by escape_xml_content)
         assert "<conversation_history>" in result
         assert "</conversation_history>" in result
-        # The actual escaping is done by escape_xml_content function
-        assert "echo" in result
+        assert "&lt;test&gt;" in result
+        assert "&amp; symbols" in result
+        assert "<tags>" not in result
 
 
 class TestMultiCommandWorkflow:
@@ -265,15 +263,16 @@ class TestMultiCommandWorkflow:
             {'command': 'wc -l *.py', 'output': '100 file1.py\n200 file2.py', 'exit_code': 0}
         ]
         
-        result = agent.analyze_with_steps(
-            question="which file is largest?",
+        result = agent.analyze(
+            "which file is largest?",
             context=context,
             max_steps=2,
-            previous_context=None,
-            conversation_history=conversation_history
+            conversation_history=conversation_history,
         )
         
-        assert result == "Based on previous commands, the answer is X"
+        assert result["answer"] == "Based on previous commands, the answer is X"
+        system_prompt = mock_client.chat.complete.call_args.kwargs["messages"][0]["content"]
+        assert "wc -l *.py" in system_prompt
         # Verify LLM was called once
         assert mock_client.chat.complete.call_count == 1
     
@@ -303,20 +302,17 @@ class TestMultiCommandWorkflow:
             'shell': 'bash'
         }
         
-        result = agent.analyze_with_steps(
-            question="test question",
+        result = agent.analyze(
+            "test question",
             context=context,
-            max_steps=1,
-            previous_context=None,
-            conversation_history=None  # No history
+            max_steps=2,
+            conversation_history=None,
         )
         
-        assert result == "Answer without history"
+        assert result["answer"] == "Answer without history"
     
     def test_prompt_includes_conversation_history(self):
         """Test that built prompt includes conversation history section."""
-        agent = MistralAgent(api_key="test-key")
-        
         context = {
             'cwd': Path.cwd(),
             'os_name': 'macOS',
@@ -327,14 +323,11 @@ class TestMultiCommandWorkflow:
             {'command': 'find . -name "*.py"', 'output': 'src/main.py\nsrc/utils.py', 'exit_code': 0}
         ]
         
-        prompt = agent._build_ask_step_prompt(
+        prompt = build_ask_step_prompt(
             question="what files did we find?",
-            step_number=1,
             max_steps=2,
-            prior_observations=[],
             context=context,
-            previous_context=None,
-            conversation_history=conversation_history
+            conversation_history=conversation_history,
         )
         
         # Verify conversation history is in prompt

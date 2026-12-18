@@ -30,11 +30,11 @@ class TestAskToolExecutor:
         assert executor.is_path_safe("./tests/test_something.py")
     
     def test_is_path_safe_home_path(self):
-        """Test that home directory paths are safe."""
-        executor = AskToolExecutor()
-        assert executor.is_path_safe("~/Documents")
-        assert executor.is_path_safe("~/test.txt")
-        assert executor.is_path_safe("~/.config/file.txt")
+        """Home paths outside cwd are denied: reads are confined to the cwd tree."""
+        executor = AskToolExecutor(cwd="/Users/santiago/projects/code_djinn")
+        assert not executor.is_path_safe("~/Documents")
+        assert not executor.is_path_safe("~/test.txt")
+        assert not executor.is_path_safe("~/.config/file.txt")
     
     def test_is_path_safe_rejects_traversal(self):
         """Test that path traversal attempts outside home/cwd are rejected.
