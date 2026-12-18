@@ -7,8 +7,9 @@ compatibility with older imports (and the current test suite).
 from __future__ import annotations
 
 import platform
-import shutil
 from typing import Optional, Tuple, TextIO
+
+from codedjinn.utils.detection import get_shell_path
 
 TEXT_COLOR_MAPPING = {
     "blue": "36;1",
@@ -49,12 +50,6 @@ def get_os_info() -> Tuple[Optional[str], Optional[str]]:
         return None, None
     except Exception:
         return None, None
-
-
-def get_shell_path(shell_name: str) -> Optional[str]:
-    """Return the full path to `shell_name`, or None if not found."""
-
-    return shutil.which(shell_name)
 
 
 def get_colored_text(text: str, color: str) -> str:

@@ -166,7 +166,7 @@ class TestUtilityFunctions(unittest.TestCase):
         with patch("shutil.which", return_value=None) as mock_which:
             shell_path = get_shell_path("nonexistent_shell")
 
-            self.assertIsNone(shell_path)
+            self.assertEqual(shell_path, "")
             mock_which.assert_called_once_with("nonexistent_shell")
 
     def test_text_color_mapping_completeness(self):

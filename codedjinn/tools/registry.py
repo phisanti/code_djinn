@@ -173,17 +173,3 @@ def build_ask_tool_schema() -> list[dict]:
             }
         }
     ]
-
-
-# Future extension point for additional tools
-# TODO: Add more ask mode tools in future phases
-# - search_files: Search for files matching pattern
-# - grep_files: Search file contents
-# - compare_files: Show differences between files
-def build_extended_tool_schema(os_name: str, shell: str, include_tools: list[str]) -> list[dict]:
-    """
-    Build extended tool schema with additional tools beyond shell execution.
-
-    NOT IMPLEMENTED IN PHASE 1 - placeholder for future work.
-    """
-    raise NotImplementedError("Extended tools not implemented in Phase 1")

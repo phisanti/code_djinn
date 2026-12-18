@@ -7,8 +7,9 @@ Heavy dependencies (Rich) are isolated here to avoid runtime overhead.
 """
 
 import configparser
+import os
+import shlex
 import subprocess
-from pathlib import Path
 from typing import Optional, Dict, Tuple
 
 from rich.console import Console
@@ -102,6 +103,7 @@ def init_config() -> None:
 
     # Save configuration
     save_config_file(config_data)
+    _remind_daemon_restart()
 
     console.print(
         Panel.fit(
@@ -311,8 +313,6 @@ def show_config() -> None:
 
 def edit_config() -> None:
     """Open config file in user's default editor."""
-    import os
-
     if not CONFIG_PATH.exists():
         console.print("[yellow]No configuration found. Creating template...[/yellow]")
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -334,8 +334,9 @@ mistral_api_key = your_key_here
 
     try:
         console.print(f"[dim]Opening {CONFIG_PATH} with {editor}...[/dim]")
-        subprocess.run([editor, str(CONFIG_PATH)], check=True)
+        subprocess.run([*shlex.split(editor), str(CONFIG_PATH)], check=True)
         console.print("[green]✓ Config file updated[/green]")
+        _remind_daemon_restart()
     except subprocess.CalledProcessError:
         console.print(f"[red]Failed to open editor: {editor}[/red]")
         console.print(f"Edit manually: {CONFIG_PATH}")
@@ -344,26 +345,37 @@ mistral_api_key = your_key_here
         console.print(f"Set EDITOR environment variable or edit manually: {CONFIG_PATH}")
 
 
+def _remind_daemon_restart() -> None:
+    """Tell the user a running daemon still holds the old configuration."""
+    from codedjinn.daemon.client import DaemonClient
+
+    if DaemonClient().is_daemon_running():
+        console.print(
+            "[yellow]Daemon is running with the old configuration. "
+            "Run 'code-djinn daemon restart' to apply changes.[/yellow]"
+        )
+
+
 def save_config_file(config: Dict[str, str]) -> None:
     """
-    Save configuration to file.
+    Merge values into the config file, preserving keys not in ``config``.
+    The file is written with mode 0600 since it holds API keys.
 
     Args:
-        config: Configuration dictionary to save
+        config: Configuration values to set (API keys go to [API_KEYS])
     """
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    cfg = configparser.ConfigParser()
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(CONFIG_PATH)
 
-    # DEFAULT section: non-sensitive settings
-    cfg["DEFAULT"] = {
-        k: v for k, v in config.items() if not ("api_key" in k or "api_token" in k)
-    }
+    for key, value in config.items():
+        section = "API_KEYS" if "api_key" in key or "api_token" in key else "DEFAULT"
+        if section not in cfg:
+            cfg.add_section(section)
+        cfg[section][key] = value
 
-    # API_KEYS section: sensitive credentials
-    cfg["API_KEYS"] = {
-        k: v for k, v in config.items() if "api_key" in k or "api_token" in k
-    }
-
-    with open(CONFIG_PATH, "w") as f:
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(CONFIG_PATH, 0o600)
+    with os.fdopen(fd, "w") as f:
         cfg.write(f)

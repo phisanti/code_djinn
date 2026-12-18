@@ -1,0 +1,35 @@
+# Byte-compiled / cache files
+__pycache__/
+.ruff_cache
+build/
+
+# Environment files
+.env
+
+# Egg info
+codedjinn.egg-info
+code_djinn.egg-info
+
+# Experiments and generated code
+experiments/*
+codebase*
+.agents_context/
+.claude/
+notes.md
+new_components
+/test_*.txt
+.opendiscussions/
+codedjinn/.benchmarking/
+
+# Documentation
+CLAUDE.md
+AGENTS.md 
+
+agno/
+.DS_Store
+client-python/
+Makefile
+.osgrep
+.active_plans/
+.semquery/
+references/
