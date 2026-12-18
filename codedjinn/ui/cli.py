@@ -1,5 +1,6 @@
 """Main CLI entry point - clean subcommand architecture with daemon support."""
 
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -214,7 +215,7 @@ def _answer(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
 
-    if not no_context:
+    if not no_context and result.get("answer", "").strip():
         trimmed_answer = trim_output(result.get("answer", ""), max_lines=30, max_chars=2000)
         session.save(f"ask: {query}", trimmed_answer, 0)
     return result
@@ -296,7 +297,28 @@ def ask(
 
     if verbose:
         _render_tool_calls(result.get("tool_calls", []))
-    typer.echo(result.get("answer", ""))
+    _print_answer(result.get("answer", ""))
+
+
+EMPTY_ANSWER_MESSAGE = (
+    "No answer: the model returned no text (it may have spent its token budget "
+    "thinking). Try rephrasing, or use --steps 3."
+)
+
+
+def _print_answer(answer: str) -> None:
+    """Print the answer; render markdown on a terminal, raw text when piped."""
+    if not answer.strip():
+        typer.echo(EMPTY_ANSWER_MESSAGE, err=True)
+        raise typer.Exit(1)
+    if not sys.stdout.isatty():
+        typer.echo(answer)
+        return
+    # rich costs ~30ms to import; only interactive output pays for it.
+    from rich.console import Console
+    from rich.markdown import Markdown
+
+    Console().print(Markdown(answer, code_theme="ansi_dark"))
 
 
 @app.command()

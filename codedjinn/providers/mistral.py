@@ -29,6 +29,10 @@ ANSWER_NOW_INSTRUCTION = (
     "Answer the question using the tool output above. "
     "Keep it concise and do not make more tool calls."
 )
+# Reasoning tokens count against max_tokens, so the final answer needs room
+# for thinking plus text; a reply that is all thinking gets one bigger retry.
+ANSWER_MAX_TOKENS = 4096
+RETRY_BUDGET_FACTOR = 2
 TRUNCATED_NOTE = "\n\n[answer truncated at the token limit]"
 # Captures a JSON string value up to its closing quote or the end of a
 # truncated argument payload.
@@ -115,12 +119,20 @@ class MistralAgent:
             kwargs["temperature"] = self.temperature
         if self.timeout:
             kwargs["timeout_ms"] = int(self.timeout * 1000)
-        return self.client.chat.complete(
-            model=self.model,
-            messages=messages,
-            max_tokens=self.max_tokens or max_tokens,
-            **kwargs,
+        budget = self.max_tokens or max_tokens
+        response = self.client.chat.complete(
+            model=self.model, messages=messages, max_tokens=budget, **kwargs
         )
+        if _spent_on_thinking(response):
+            # Reasoning models count thinking against max_tokens; a reply cut
+            # off before any text or tool call is retried once with more room.
+            response = self.client.chat.complete(
+                model=self.model,
+                messages=messages,
+                max_tokens=budget * RETRY_BUDGET_FACTOR,
+                **kwargs,
+            )
+        return response
 
     def generate_command(
         self,
@@ -385,9 +397,19 @@ class MistralAgent:
         """Ask for a plain-text answer grounded in the tool results so far."""
         response = self._complete(
             messages=messages + [{"role": "user", "content": ANSWER_NOW_INSTRUCTION}],
-            max_tokens=1200,
+            max_tokens=ANSWER_MAX_TOKENS,
         )
         return _message_text(response.choices[0].message)
+
+
+def _spent_on_thinking(response) -> bool:
+    """True when the reply hit the token limit with no text and no tool call."""
+    choice = response.choices[0]
+    return (
+        choice.finish_reason == "length"
+        and not choice.message.tool_calls
+        and not _message_text(choice.message)
+    )
 
 
 def _message_text(message) -> str:
