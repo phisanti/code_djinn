@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from codedjinn.tools.sensitive_paths import is_sensitive_path
+from codedjinn.tools.sensitive_paths import is_readable_path
 
 
 class AskToolExecutor:
@@ -79,7 +79,7 @@ class AskToolExecutor:
 
         Allows files inside the working directory tree, after resolving
         symlinks, unless the path names a secret location (see
-        ``is_sensitive_path``). Everything else is denied: absolute paths
+        ``is_readable_path``). Everything else is denied: absolute paths
         outside cwd, the rest of $HOME, ``..`` traversal, and links that
         escape the tree.
 
@@ -98,15 +98,7 @@ class AskToolExecutor:
             >>> executor.is_path_safe('~/.ssh/id_rsa')
             False
         """
-        candidate = Path(self.cwd) / Path(path).expanduser()
-        try:
-            resolved = candidate.resolve()
-        except (OSError, RuntimeError):
-            return False
-        return (
-            resolved.is_relative_to(Path(self.cwd).resolve())
-            and not is_sensitive_path(candidate)
-        )
+        return is_readable_path(self.cwd, path)
 
     def is_file_readable(self, path: str) -> dict:
         """Check if file is readable and safe to read.

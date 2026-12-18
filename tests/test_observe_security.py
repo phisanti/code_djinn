@@ -117,6 +117,42 @@ def test_rejects_sensitive_path_arguments(command, home, project):
     assert "PRIVATE KEY" not in result
 
 
+@pytest.mark.parametrize("command", [
+    "grep -r KEY ~/.config",
+    "rg foo ~",
+    "find ~ -name id_rsa",
+    "ls -R ~",
+    "ls ..",
+    "cat /etc/hosts",
+    "rg --ignore-file=/etc/hosts foo",
+    "cat README.md | grep -f /etc/hosts",
+])
+def test_rejects_paths_outside_cwd(command, home, project):
+    executor = ObserveExecutor(cwd=str(project))
+
+    result = executor.execute_observe_command(command)
+
+    assert "outside the working directory" in result
+    assert "PRIVATE KEY" not in result
+
+
+def test_rejects_symlink_escaping_cwd_in_observe_command(home, project):
+    (project / "link").symlink_to(home)
+
+    result = ObserveExecutor(cwd=str(project)).execute_observe_command("ls -R link")
+
+    assert "outside the working directory" in result
+
+
+def test_allows_paths_inside_cwd(project):
+    (project / "sub").mkdir()
+    (project / "sub" / "a.txt").write_text("needle")
+    executor = ObserveExecutor(cwd=str(project))
+
+    assert "needle" in executor.execute_observe_command("grep -r needle sub")
+    assert "needle" in executor.execute_observe_command(f"cat {project}/sub/a.txt")
+
+
 def test_rejects_symlink_to_secret_in_observe_command(home, project):
     (project / "notes.txt").symlink_to(home / ".ssh" / "id_rsa")
 

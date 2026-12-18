@@ -34,7 +34,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from codedjinn.tools.sensitive_paths import is_sensitive_path
+from codedjinn.tools.sensitive_paths import is_readable_path
 
 SHELL_OPERATOR_CHARS = ";&|<>"
 
@@ -233,8 +233,8 @@ class ObserveExecutor:
             flag = _matching_flag(arg, self._commands[name])
             if flag:
                 raise ValueError(f"'{name} {flag}' can write files or run programs")
-            if is_sensitive_path(self._argument_path(arg)):
-                raise ValueError(f"'{arg}' refers to a protected path")
+            if not is_readable_path(str(self.cwd), _path_value(arg)):
+                raise ValueError(f"'{arg}' is outside the working directory or refers to a protected path")
 
         if name == "git":
             _check_git(args)
@@ -244,11 +244,6 @@ class ObserveExecutor:
             raise ValueError("uniq may not write an output file")
         elif name == "semquery" and (not args or args[0] not in SEMQUERY_READ_SUBCOMMANDS):
             raise ValueError(f"semquery is limited to: {', '.join(sorted(SEMQUERY_READ_SUBCOMMANDS))}")
-
-    def _argument_path(self, arg: str) -> Path:
-        """Interpret an argument (or a --flag=value value) as a path under cwd."""
-        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
-        return Path(self.cwd) / os.path.expanduser(value)
 
     def _run_pipeline(self, pipeline: list[list[str]]) -> tuple[str, str]:
         """Run argv stages connected by pipes, without a shell.
@@ -280,6 +275,11 @@ class ObserveExecutor:
             stderr.seek(0)
             errors = stderr.read()
         return stdout.decode(errors="replace"), errors.decode(errors="replace")
+
+
+def _path_value(arg: str) -> str:
+    """Return the path an argument may name, taking the value of --flag=value."""
+    return arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
 
 
 def _matching_flag(arg: str, flags: frozenset[str]) -> Optional[str]:
