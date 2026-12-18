@@ -1,14 +1,12 @@
 """Ask-mode helpers that keep provider classes focused on API orchestration.
 
 The functions here are provider-neutral. They handle deterministic request
-processing that should not require an LLM round trip, plus compatibility
-formatting for older multi-step tests.
+processing that should not require an LLM round trip.
 """
 
 import re
 from typing import Any
 
-from codedjinn.context.parser import escape_xml_content
 from codedjinn.tools.ask_executor import AskToolExecutor
 
 
@@ -97,64 +95,3 @@ def _read_verb_targets_path(lowered_question: str, path: str) -> bool:
     )
     return re.search(direct_read_pattern, lowered_question) is not None
 
-
-def format_observations_xml(observations: list[dict[str, Any]]) -> str:
-    """Render observations as XML for legacy prompt/test compatibility.
-
-    Multi-step ask now keeps tool output in the model message chain. This
-    formatter remains as a stable compatibility surface for older tests and any
-    caller that still builds prompt fragments from observations.
-    """
-    if not observations:
-        return ""
-
-    lines = ["<prior_observations>"]
-    for obs in observations:
-        step = obs.get("step", "")
-        tool = escape_xml_content(str(obs.get("tool", "")))
-        path = escape_xml_content(str(obs.get("path", "")))
-        context = escape_xml_content(str(obs.get("context", "")))
-        result = str(obs.get("result", ""))
-        if len(result) > 500:
-            result = result[:500] + "\n[... file truncated ...]"
-        result = escape_xml_content(result)
-
-        lines.append(f'  <observation step="{step}" tool="{tool}">')
-        if path:
-            lines.append(f"    <path>{path}</path>")
-        if context:
-            lines.append(f"    <context>{context}</context>")
-        lines.append(f"    <result>{result}</result>")
-        lines.append("  </observation>")
-    lines.append("</prior_observations>")
-    return "\n".join(lines)
-
-
-def format_observations_for_synthesis(observations: list[dict[str, Any]]) -> str:
-    """Render observations as compact text for fallback answer synthesis."""
-    if not observations:
-        return ""
-
-    chunks = []
-    for obs in observations:
-        tool = obs.get("tool", "unknown")
-        path = obs.get("path", "")
-        command = obs.get("command", "")
-        context = obs.get("context", "")
-        result = str(obs.get("result", ""))
-        if len(result) > 800:
-            result = result[:800] + "\n[... content truncated ...]"
-
-        if tool == "read_file":
-            heading = f"[File: {path}]"
-        elif tool == "execute_observe_command":
-            heading = f"[Command: {command}]"
-        else:
-            heading = f"[{tool}]"
-
-        if context:
-            chunks.append(f"{heading}\nReason: {context}\n{result}")
-        else:
-            chunks.append(f"{heading}\n{result}")
-
-    return "\n\n".join(chunks)

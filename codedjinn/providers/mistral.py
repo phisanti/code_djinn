@@ -1,29 +1,39 @@
 """Mistral-based agent using native tool calling API."""
 
 import json
-from typing import Optional, TYPE_CHECKING
+import re
+from typing import Callable, Optional, TYPE_CHECKING
 
-from codedjinn.core.client_cache import get_cached_client
-from codedjinn.providers.ask_helpers import (
-    format_observations_for_synthesis,
-    format_observations_xml,
-    maybe_answer_file_content_question,
+from codedjinn.context.agent_prompts import (
+    build_ask_step_prompt,
+    build_ask_system_prompt,
+    build_run_system_prompt,
+    build_step_guidance,
 )
-from codedjinn.tools.registry import build_mistral_tool_schema, build_ask_tool_schema
+from codedjinn.core.client_cache import get_cached_client
+from codedjinn.core.configs import ModelConfig
+from codedjinn.providers.ask_helpers import maybe_answer_file_content_question
 from codedjinn.tools.ask_executor import AskToolExecutor
 from codedjinn.tools.observe_executor import ObserveExecutor
-from codedjinn.context import (
-    build_prompt,
-    build_run_prompt,
-    build_ask_prompt,
-    init_session_state_for_steps,
-    advance_step_budget,
-    refresh_step_context,
-)
-from codedjinn.context.parser import escape_xml_content
+from codedjinn.tools.registry import build_ask_tool_schema, build_mistral_tool_schema
 
 if TYPE_CHECKING:
     from mistralai import Mistral
+
+
+# Tool name -> (argument holding the target, executor callable).
+ToolRunners = dict[str, tuple[str, Callable[[str], str]]]
+
+PREVIEW_CHARS = 200
+ANSWER_NOW_INSTRUCTION = (
+    "Answer the question using the tool output above. "
+    "Keep it concise and do not make more tool calls."
+)
+TRUNCATED_NOTE = "\n\n[answer truncated at the token limit]"
+# Captures a JSON string value up to its closing quote or the end of a
+# truncated argument payload.
+PARTIAL_ANSWER_PATTERN = re.compile(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)', re.DOTALL)
+DANGLING_UNICODE_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{0,3}$")
 
 
 class MistralAgent:
@@ -31,9 +41,9 @@ class MistralAgent:
     Adapter between Code Djinn workflows and Mistral chat/tool calls.
 
     The class owns provider-specific message construction, tool-call execution,
-    and response normalization. Context collection, shell execution, and tool
-    schema definitions live in neighboring modules so this file stays focused on
-    the Mistral protocol.
+    and response normalization. Prompts, context collection, shell execution,
+    and tool schema definitions live in neighboring modules so this file stays
+    focused on the Mistral protocol.
 
     Performance-focused design with three initialization paths:
     1. Daemon mode: Use pre-initialized client (fastest, ~0ms overhead)
@@ -46,7 +56,10 @@ class MistralAgent:
         api_key: Optional[str] = None,
         model: str = "mistral-small-latest",
         use_cache: bool = True,
-        client: Optional["Mistral"] = None
+        client: Optional["Mistral"] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ):
         """
         Initialize Mistral agent.
@@ -56,8 +69,16 @@ class MistralAgent:
             model: Model identifier (default: mistral-small-latest)
             use_cache: Use client caching for performance (default: True)
             client: Pre-initialized Mistral client (for daemon mode)
+            temperature: Sampling temperature; None omits it from requests
+                (reasoning models reject explicit values)
+            max_tokens: Token cap overriding each call's default; None keeps
+                the per-call defaults
+            timeout: Per-request timeout in seconds; None uses the SDK default
         """
         self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.timeout = timeout
 
         if client:
             # Daemon mode: use pre-initialized client (fastest)
@@ -69,6 +90,37 @@ class MistralAgent:
             # Testing mode: fresh client (slowest)
             from mistralai import Mistral
             self.client = Mistral(api_key=api_key)
+
+    @classmethod
+    def from_config(
+        cls, config: ModelConfig, client: Optional["Mistral"] = None
+    ) -> "MistralAgent":
+        """Create an agent honouring the configured model, sampling and timeout."""
+        return cls(
+            api_key=config.api_key,
+            model=config.model,
+            client=client,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            timeout=config.timeout,
+        )
+
+    def _complete(self, messages: list, max_tokens: int, **kwargs):
+        """Send one chat completion with the agent's request options.
+
+        Temperature is only sent when configured, and the configured
+        max_tokens overrides the call-site default.
+        """
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
+        if self.timeout:
+            kwargs["timeout_ms"] = int(self.timeout * 1000)
+        return self.client.chat.complete(
+            model=self.model,
+            messages=messages,
+            max_tokens=self.max_tokens or max_tokens,
+            **kwargs,
+        )
 
     def generate_command(
         self,
@@ -92,33 +144,34 @@ class MistralAgent:
 
         Returns:
             Shell command string
+
+        Raises:
+            ValueError: if the model replies without a command tool call
         """
-        # Build system prompt with full context
-        system_prompt = self._build_system_prompt(
+        system_prompt = build_run_system_prompt(
             context, previous_context, conversation_history, context_result=context_result
         )
-
-        # Get tool schema for shell execution
-        tools = self._get_tool_schema(context)
-
-        # Single LLM call with forced tool use
-        response = self.client.chat.complete(
-            model=self.model,
+        response = self._complete(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": query}
             ],
-            tools=tools,
-            tool_choice="any",  # Force tool call
-            temperature=0.3,
             max_tokens=500,
+            tools=build_mistral_tool_schema(os_name=context['os_name'], shell=context['shell']),
+            tool_choice="any",  # Force tool call
         )
 
-        # Extract command from tool call
-        tool_call = response.choices[0].message.tool_calls[0]
-        arguments = json.loads(tool_call.function.arguments)
-        command = arguments["command"]
+        message = response.choices[0].message
+        # tool_choice="any" should force a tool call, but models can still
+        # answer in plain text (e.g. a refusal); surface that text instead of
+        # failing on a missing attribute.
+        if not message.tool_calls:
+            reply = _message_text(message) or "empty reply"
+            raise ValueError(f"Model did not return a command: {reply}")
 
+        command = _parse_arguments(message.tool_calls[0]).get("command", "").strip()
+        if not command:
+            raise ValueError("Model returned an empty command.")
         return command
 
     def analyze(
@@ -155,37 +208,43 @@ class MistralAgent:
         Returns:
             Dict with 'answer' and 'tool_calls' for accountability.
         """
+        file_executor = AskToolExecutor(cwd=str(context['cwd']))
         # Exact file-content reads are deterministic and common in ask mode.
         # Handling them before model dispatch avoids latency and prevents the
         # model from hallucinating that a present file is missing.
-        direct_file_answer = self._maybe_answer_file_content_question(
-            question=question,
-            file_executor=AskToolExecutor(cwd=str(context['cwd'])),
-        )
+        direct_file_answer = maybe_answer_file_content_question(question, file_executor)
         if direct_file_answer is not None:
             return direct_file_answer
 
+        runners: ToolRunners = {
+            "read_file": ("path", file_executor.execute_read_file),
+            "execute_observe_command": (
+                "command",
+                ObserveExecutor(
+                    cwd=str(context['cwd']), extra_commands=extra_commands
+                ).execute_observe_command,
+            ),
+        }
+
         if max_steps == 1:
-            return self._analyze_single_shot(
-                question, context, previous_context, conversation_history,
-                extra_commands=extra_commands, skill=skill, context_result=context_result,
+            system_prompt = build_ask_system_prompt(
+                context, previous_context, conversation_history,
+                skill=skill, context_result=context_result,
             )
+            return self._analyze_single_shot(question, system_prompt, runners)
 
-        return self._analyze_multi_step(
-            question, context, previous_context, max_steps, conversation_history,
-            extra_commands=extra_commands, skill=skill, context_result=context_result,
+        system_prompt = build_ask_step_prompt(
+            question=question,
+            max_steps=max_steps,
+            context=context,
+            previous_context=previous_context,
+            conversation_history=conversation_history,
+            skill=skill,
+            context_result=context_result,
         )
+        return self._analyze_multi_step(question, system_prompt, max_steps, runners)
 
-    def _analyze_single_shot(
-        self,
-        question: str,
-        context: dict,
-        previous_context: dict = None,
-        conversation_history: list = None,
-        extra_commands: list = None,
-        skill=None,
-        context_result=None,
-    ) -> dict:
+    def _analyze_single_shot(self, question: str, system_prompt: str, runners: ToolRunners) -> dict:
         """
         Answer an ask request with at most one model-selected tool round.
 
@@ -194,664 +253,215 @@ class MistralAgent:
         tool, we immediately follow up with the tool result and ask for a final
         text answer.
         """
-        file_executor = AskToolExecutor(cwd=str(context['cwd']))
-        observe_executor = ObserveExecutor(cwd=str(context['cwd']), extra_commands=extra_commands)
-        tool_calls_executed = []
-
-        system_prompt = self._build_ask_system_prompt(
-            context, previous_context, conversation_history, skill=skill, context_result=context_result
-        )
-
-        # Let the model answer directly when context is sufficient. Tool use
-        # remains available for file/repository lookup questions.
-        response = self.client.chat.complete(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": question},
-            ],
-            tools=self._get_ask_tools(),
-            tool_choice="auto",
-            temperature=0.3,
+        tool_calls_executed: list[dict] = []
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question},
+        ]
+        response = self._complete(
+            messages=messages,
             max_tokens=1200,
+            tools=build_ask_tool_schema(),
+            tool_choice="auto",
         )
-
         message = response.choices[0].message
 
-        # Single-shot mode intentionally executes only the first requested tool.
+        # Single-shot mode intentionally executes only the first evidence tool.
         # That keeps latency predictable for the default `ask` path; users can
         # opt into multi-step mode when a question needs iterative search.
-        if hasattr(message, 'tool_calls') and message.tool_calls:
-            for tool_call in message.tool_calls:
-                tool_name = tool_call.function.name
-                try:
-                    tool_args = json.loads(tool_call.function.arguments)
-                except json.JSONDecodeError:
-                    tool_args = {}
+        for tool_call in message.tool_calls or []:
+            name = tool_call.function.name
+            if name == "finish_reasoning":
+                answer = _parse_arguments(tool_call).get("answer", "")
+                return {"answer": answer.strip(), "tool_calls": tool_calls_executed}
+            if name in runners:
+                output = self._run_tool(tool_call, runners, tool_calls_executed)
+                messages.append(_assistant_entry(message, [tool_call]))
+                messages.append(_tool_reply(tool_call, output))
+                return {
+                    "answer": self._answer_from_messages(messages),
+                    "tool_calls": tool_calls_executed,
+                }
 
-                if tool_name == "read_file":
-                    path = tool_args.get("path", "")
-                    context_str = tool_args.get("context", "")
-                    file_content = file_executor.execute_read_file(path)
-
-                    # Track for accountability
-                    tool_calls_executed.append({
-                        'tool': 'read_file',
-                        'path': path,
-                        'context': context_str,
-                        'output': file_content[:200] + "..." if len(file_content) > 200 else file_content
-                    })
-
-                    # Follow-up call for answer
-                    message = self._follow_up_with_tool_result(
-                        system_prompt, question, tool_call, file_content
-                    )
-                    break
-
-                elif tool_name == "execute_observe_command":
-                    command = tool_args.get("command", "")
-                    context_str = tool_args.get("context", "")
-                    command_output = observe_executor.execute_observe_command(command)
-
-                    # Track for accountability
-                    tool_calls_executed.append({
-                        'tool': 'execute_observe_command',
-                        'command': command,
-                        'context': context_str,
-                        'output': command_output[:200] + "..." if len(command_output) > 200 else command_output
-                    })
-
-                    # Follow-up call for answer
-                    message = self._follow_up_with_tool_result(
-                        system_prompt, question, tool_call, command_output
-                    )
-                    break
-
-                elif tool_name == "finish_reasoning":
-                    answer = tool_args.get("answer", "").strip()
-                    return {"answer": answer, "tool_calls": tool_calls_executed}
-
-        # Extract answer
-        content = getattr(message, "content", "")
-        if isinstance(content, list):
-            answer = "\n".join(str(part) for part in content).strip()
-        else:
-            answer = ("" if content is None else str(content)).strip()
-
-        return {"answer": answer, "tool_calls": tool_calls_executed}
-
-    def _maybe_answer_file_content_question(self, question: str, file_executor: AskToolExecutor) -> dict | None:
-        """Compatibility wrapper around the deterministic file-content helper."""
-        return maybe_answer_file_content_question(question, file_executor)
+        return {"answer": _message_text(message), "tool_calls": tool_calls_executed}
 
     def _analyze_multi_step(
-        self,
-        question: str,
-        context: dict,
-        previous_context: dict = None,
-        max_steps: int = 3,
-        conversation_history: list = None,
-        extra_commands: list = None,
-        skill=None,
-        context_result=None,
+        self, question: str, system_prompt: str, max_steps: int, runners: ToolRunners
     ) -> dict:
         """
         Multi-step ask mode: maintain full conversation history across steps.
 
-        This path preserves the full message array with assistant responses and
-        tool results. The system prompt is built once, while step metadata is
-        added as user messages. Rebuilding the system prompt each step would
-        duplicate context and make tool-result grounding less reliable.
-
-        Design:
-        1. Build base system prompt once (includes all context)
-        2. Initialize messages with [system, user]
-        3. For each step:
-           - Call LLM with accumulated messages
-           - Append assistant response with tool_calls
-           - Execute tools, append tool results
-           - Add step context as user message for next iteration
-        4. Return final answer with full tool call history
+        The system prompt is built once; step guidance is added as user
+        messages and every tool result is appended as a tool message, so later
+        steps (and the exhaustion fallback) are grounded in the full evidence.
         """
-        file_executor = AskToolExecutor(cwd=str(context['cwd']))
-        observe_executor = ObserveExecutor(cwd=str(context['cwd']), extra_commands=extra_commands)
-        tool_calls_executed = []
-
-        # Initialize step budget tracking
-        session_state = init_session_state_for_steps(max_steps)
-
-        # Build the base prompt once. Tool results are appended as tool messages
-        # so the model can ground later steps in the exact evidence it asked for.
-        system_prompt = self._build_ask_step_prompt(
-            question=question,
-            step_number=1,
-            max_steps=max_steps,
-            context=context,
-            previous_context=previous_context,
-            conversation_history=conversation_history,
-            skill=skill,
-            context_result=context_result,
-        )
-
-        # Initialize messages array with system + user
-        # This array will grow as we accumulate conversation history
+        tool_calls_executed: list[dict] = []
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": question},
         ]
 
-        # Multi-step reasoning loop
-        for step_num in range(1, max_steps + 1):
-            refresh_step_context(session_state)
-
-            # Step guidance is sent as user text rather than mutating the system
-            # prompt. That preserves a stable instruction hierarchy while still
-            # nudging the model to finish as the budget shrinks.
-            remaining = max_steps - step_num + 1
-
-            if step_num >= max_steps:
-                step_context = (
-                    f"Final step ({step_num}/{max_steps}). "
-                    f"Use finish_reasoning with the best answer from gathered evidence."
-                )
-            elif remaining <= 1:
-                step_context = (
-                    f"Step {step_num}/{max_steps}. One step remains after this. "
-                    f"Gather only critical missing evidence, then finish."
-                )
-            elif remaining <= 2:
-                step_context = (
-                    f"Step {step_num}/{max_steps}. {remaining} steps remain. "
-                    f"Keep searches focused and prepare to synthesize."
-                )
-            elif step_num == 1:
-                step_context = (
-                    f"Step {step_num}/{max_steps}. Search first for broad file questions, "
-                    f"then read only specific files if needed."
-                )
-            else:
-                step_context = (
-                    f"Step {step_num}/{max_steps}. {remaining} steps remain. "
-                    f"Continue with the smallest useful read-only check."
-                )
-
-            messages.append({"role": "user", "content": step_context})
-
-            # Call LLM with accumulated conversation history
-            response = self.client.chat.complete(
-                model=self.model,
-                messages=messages,  # Full conversation history
-                tools=self._get_ask_tools(),
-                tool_choice="auto",  # Model decides when to use tools
-                temperature=0.3,
+        for step in range(1, max_steps + 1):
+            messages.append({"role": "user", "content": build_step_guidance(step, max_steps)})
+            choice = self._complete(
+                messages=messages,
                 max_tokens=2048,
-            )
+                tools=build_ask_tool_schema(),
+                tool_choice="auto",
+            ).choices[0]
 
-            choice = response.choices[0]
-            assistant_message = choice.message
-
-            # Mistral can truncate either normal text or JSON tool arguments at
-            # the token limit. Recovering partial text is better than returning
-            # an empty answer after the user waited through multiple steps.
-            if choice.finish_reason == "length":
-                content = getattr(assistant_message, "content", "") or ""
-                if isinstance(content, list):
-                    content = "\n".join(str(p) for p in content)
-                content = content.strip()
-                # Also try to recover text from a truncated finish_reasoning call
-                partial_from_tool = ""
-                if hasattr(assistant_message, "tool_calls") and assistant_message.tool_calls:
-                    for _tc in assistant_message.tool_calls:
-                        if _tc.function.name == "finish_reasoning":
-                            import re as _re
-                            m = _re.search(r'"answer"\s*:\s*"(.*)', _tc.function.arguments, _re.DOTALL)
-                            if m:
-                                partial_from_tool = m.group(1)
-                answer = partial_from_tool if len(partial_from_tool) > len(content) else content
+            answer = self._take_step(choice, messages, runners, tool_calls_executed)
+            if answer is not None:
                 return {"answer": answer, "tool_calls": tool_calls_executed}
 
-            # Check if model used tools
-            if hasattr(assistant_message, 'tool_calls') and assistant_message.tool_calls:
-                # Append assistant message with tool calls to conversation
-                messages.append({
-                    "role": "assistant",
-                    "content": getattr(assistant_message, "content", "") or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments
-                            }
-                        }
-                        for tc in assistant_message.tool_calls
-                    ]
-                })
-
-                # Mistral may emit evidence-gathering tools and finish_reasoning
-                # in the same response. Execute evidence tools first so a final
-                # answer never ignores data requested in that same turn.
-                finish_call = None
-                for tool_call in assistant_message.tool_calls:
-                    tool_name = tool_call.function.name
-                    try:
-                        tool_args = json.loads(tool_call.function.arguments)
-                    except json.JSONDecodeError:
-                        if tool_name == "finish_reasoning":
-                            # Mistral truncated the answer JSON — recover partial text
-                            import re as _re
-                            m = _re.search(r'"answer"\s*:\s*"(.*)', tool_call.function.arguments, _re.DOTALL)
-                            partial = m.group(1) if m else tool_call.function.arguments
-                            tool_args = {"answer": partial}
-                        else:
-                            tool_args = {}
-
-                    if tool_name == "finish_reasoning":
-                        # Defer processing until after other tools
-                        finish_call = tool_args
-                        continue
-
-                    elif tool_name == "read_file":
-                        path = tool_args.get("path", "")
-                        context_str = tool_args.get("context", "")
-                        file_content = file_executor.execute_read_file(path)
-
-                        # Track for accountability
-                        tool_calls_executed.append({
-                            'tool': 'read_file',
-                            'path': path,
-                            'context': context_str,
-                            'output': file_content[:200] + "..." if len(file_content) > 200 else file_content
-                        })
-
-                        # Keep full tool content in the conversation. The short
-                        # preview in tool_calls_executed is only for UI display.
-                        messages.append({
-                            "role": "tool",
-                            "content": file_content,
-                            "tool_call_id": tool_call.id
-                        })
-
-                    elif tool_name == "execute_observe_command":
-                        command = tool_args.get("command", "")
-                        context_str = tool_args.get("context", "")
-                        command_output = observe_executor.execute_observe_command(command)
-
-                        # Track for accountability
-                        tool_calls_executed.append({
-                            'tool': 'execute_observe_command',
-                            'command': command,
-                            'context': context_str,
-                            'output': command_output[:200] + "..." if len(command_output) > 200 else command_output
-                        })
-
-                        # Keep full command output in the model context; only
-                        # the user-facing accountability preview is truncated.
-                        messages.append({
-                            "role": "tool",
-                            "content": command_output,
-                            "tool_call_id": tool_call.id
-                        })
-
-                # Process finish_reasoning if it was called (after executing other tools)
-                if finish_call:
-                    answer = finish_call.get("answer", "").strip()
-                    return {"answer": answer, "tool_calls": tool_calls_executed}
-
-            else:
-                # No tool calls - model provided direct text response
-                # This is the final answer
-                content = getattr(assistant_message, "content", "")
-                if isinstance(content, list):
-                    answer = "\n".join(str(part) for part in content).strip()
-                else:
-                    answer = ("" if content is None else str(content)).strip()
-
-                return {"answer": answer, "tool_calls": tool_calls_executed}
-
-            # Advance step budget for next iteration
-            advance_step_budget(session_state)
-
-        # Steps exhausted without explicit finish_reasoning or text response
-        # Try to extract answer from last assistant message
-        if messages and messages[-1]["role"] == "assistant":
-            content = messages[-1].get("content", "")
-            answer = content.strip() if content else ""
-        else:
-            answer = ""
-
-        # If still no answer, synthesize from tool results
-        if not answer and tool_calls_executed:
-            answer = self._synthesize_from_tool_calls(question, tool_calls_executed)
-
+        # Steps exhausted without finish_reasoning or a text reply.
+        answer = self._answer_from_messages(messages)
         return {"answer": answer, "tool_calls": tool_calls_executed}
 
-    def _synthesize_from_tool_calls(self, question: str, tool_calls: list) -> str:
+    def _take_step(
+        self, choice, messages: list, runners: ToolRunners, tool_calls_executed: list
+    ) -> Optional[str]:
         """
-        Fallback synthesis when steps exhausted without explicit answer.
+        Apply one model turn to the conversation.
 
-        Args:
-            question: Original question
-            tool_calls: List of executed tool calls with results
-
-        Returns:
-            Synthesized answer
+        Returns the final answer when the turn ends the investigation, or None
+        when the model gathered evidence and another step should follow.
         """
-        # Format tool results
-        evidence = []
-        for i, tc in enumerate(tool_calls, 1):
-            tool = tc.get('tool', 'unknown')
-            if tool == 'read_file':
-                path = tc.get('path', '')
-                output = tc.get('output', '')
-                evidence.append(f"{i}. Read {path}:\n{output}\n")
-            elif tool == 'execute_observe_command':
-                command = tc.get('command', '')
-                output = tc.get('output', '')
-                evidence.append(f"{i}. Executed `{command}`:\n{output}\n")
+        message = choice.message
 
-        evidence_text = "\n".join(evidence)
+        # Mistral can truncate either normal text or JSON tool arguments at the
+        # token limit. Keep whatever answer text survived; otherwise answer
+        # from the evidence gathered so far rather than returning nothing.
+        if choice.finish_reason == "length":
+            partial = _truncated_answer(message)
+            if partial:
+                return partial + TRUNCATED_NOTE
+            return self._answer_from_messages(messages)
 
-        # Make synthesis call
-        synthesis_prompt = f"""You are Code Djinn. Based on the gathered information below,
-provide a clear, concise answer to the original question.
+        if not message.tool_calls:
+            return _message_text(message)
 
-Original question: {question}
+        # Every tool_call id needs a matching tool reply, or the next request
+        # is rejected. Evidence tools run even when finish_reasoning arrives in
+        # the same turn so the accountability record is complete.
+        messages.append(_assistant_entry(message, message.tool_calls))
+        answer = None
+        for tool_call in message.tool_calls:
+            if tool_call.function.name == "finish_reasoning":
+                answer = _parse_arguments(tool_call).get("answer", "").strip()
+                reply = "Answer recorded." if answer else (
+                    "Error: finish_reasoning needs a non-empty answer."
+                )
+            else:
+                reply = self._run_tool(tool_call, runners, tool_calls_executed)
+            messages.append(_tool_reply(tool_call, reply))
 
-Gathered information:
-{evidence_text}
+        return answer or None
 
-Please provide your answer based on this evidence."""
-
-        try:
-            response = self.client.chat.complete(
-                model=self.model,
-                messages=[
-                    {"role": "user", "content": synthesis_prompt}
-                ],
-                temperature=0.3,
-                max_tokens=1200,
-            )
-
-            content = response.choices[0].message.content
-            return content.strip() if content else "Unable to synthesize answer from gathered evidence."
-
-        except Exception:
-            # If synthesis fails, return formatted evidence
-            return f"Based on the investigation:\n\n{evidence_text}"
-
-    def _format_observations_xml(self, observations: list) -> str:
-        """Compatibility wrapper for tests/tools expecting XML observations."""
-        return format_observations_xml(observations)
-
-    def _format_observations_for_synthesis(self, observations: list) -> str:
-        """Compatibility wrapper for tests/tools expecting text observations."""
-        return format_observations_for_synthesis(observations)
-
-    def _follow_up_with_tool_result(
-        self,
-        system_prompt: str,
-        question: str,
-        tool_call,
-        tool_result: str
-    ):
+    def _run_tool(self, tool_call, runners: ToolRunners, tool_calls_executed: list) -> str:
         """
-        Make follow-up call with tool result to get model's answer (single-shot mode).
+        Execute one evidence tool call and record a preview for the UI.
 
-        Constructs a proper message chain with assistant tool call and tool result,
-        then adds explicit user prompt to force text response instead of additional
-        tool calls.
+        Returns the full tool output for the model; only the accountability
+        record is shortened. Unknown tools get an error reply the model can see.
         """
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": question},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [tool_call]
-            },
-            {
-                "role": "tool",
-                "content": tool_result,
-                "tool_call_id": tool_call.id
-            },
-            {
-                "role": "user",
-                "content": "Answer the question using the tool output above. Keep it concise and do not make more tool calls."
-            }
-        ]
+        name = tool_call.function.name
+        if name not in runners:
+            return f"Error: unknown tool '{name}'."
 
-        response = self.client.chat.complete(
-            model=self.model,
-            messages=messages,
-            temperature=0.3,
+        target_arg, run = runners[name]
+        arguments = _parse_arguments(tool_call)
+        target = arguments.get(target_arg, "")
+        output = run(target)
+        tool_calls_executed.append({
+            "tool": name,
+            target_arg: target,
+            "context": arguments.get("context", ""),
+            "output": _preview(output),
+        })
+        return output
+
+    def _answer_from_messages(self, messages: list) -> str:
+        """Ask for a plain-text answer grounded in the tool results so far."""
+        response = self._complete(
+            messages=messages + [{"role": "user", "content": ANSWER_NOW_INSTRUCTION}],
             max_tokens=1200,
         )
+        return _message_text(response.choices[0].message)
 
-        return response.choices[0].message
 
-    def analyze_with_steps(
-        self,
-        question: str,
-        context: dict,
-        max_steps: int = 3,
-        previous_context: dict = None,
-        conversation_history: list = None
-    ) -> str:
-        """
-        DEPRECATED: Use analyze(max_steps=N) instead.
+def _message_text(message) -> str:
+    """Normalize assistant content (str, list of chunks, or None) to text.
 
-        This method is kept for backwards compatibility but delegates to
-        the unified analyze() method.
-        """
-        result = self.analyze(
-            question=question,
-            context=context,
-            previous_context=previous_context,
-            max_steps=max_steps,
-            conversation_history=conversation_history
-        )
-        return result["answer"]
+    Reasoning models return a chunk list mixing thinking and text chunks;
+    only the text chunks are the answer.
+    """
+    content = getattr(message, "content", None)
+    if isinstance(content, list):
+        texts = (getattr(part, "text", None) for part in content)
+        return "\n".join(text for text in texts if isinstance(text, str)).strip()
+    return ("" if content is None else str(content)).strip()
 
-    def _build_system_prompt(
-        self,
-        context: dict,
-        previous_context: dict = None,
-        conversation_history: list = None,
-        context_result=None,
-    ) -> str:
-        """Build the run-mode system prompt from cached or fresh context."""
-        if context_result is not None:
-            # Daemon callers pass a cached ContextualiserResult so prompt
-            # construction does not repeat shell history and project scans.
-            base = build_run_prompt(context_result)
-        else:
-            base = build_prompt(
-                mode="run",
-                os_name=context['os_name'],
-                shell=context['shell'],
-                cwd=str(context['cwd']),
-                session_context=previous_context,
-            )
-        if conversation_history:
-            base += "\n\n" + self._format_conversation_history_xml(conversation_history)
-        return base
 
-    def _build_skill_xml(self, skill) -> str:
-        """Render a SkillConfig as an XML block prepended to the system prompt.
+def _parse_arguments(tool_call) -> dict:
+    """Decode tool-call arguments, treating malformed JSON as no arguments."""
+    try:
+        arguments = json.loads(tool_call.function.arguments)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return arguments if isinstance(arguments, dict) else {}
 
-        The <override> element instructs the model to follow <mandatory_protocol>
-        instead of its default heuristics. Skill XML is prepended (not appended)
-        so the model sees it before base ask instructions — ordering matters for
-        instruction following. All dynamic fields are XML-escaped to prevent
-        prompt injection. Caller must ensure skill is not None.
-        """
-        name = escape_xml_content(skill.name)
-        title = escape_xml_content(skill.title)
-        description = escape_xml_content(skill.description)
-        cmd_elements = "".join(
-            f"    <command>{escape_xml_content(c)}</command>\n"
-            for c in skill.extra_commands
-        )
-        return (
-            f"<active_skill>\n"
-            f"  <name>{name}</name>\n"
-            f"  <title>{title}</title>\n"
-            f"  <steps>{skill.steps}</steps>\n"
-            f"  <extra_commands>\n{cmd_elements}  </extra_commands>\n"
-            f"  <override>MANDATORY: Ignore default search/investigation behavior. "
-            f"You MUST follow the protocol in mandatory_protocol exactly, step by step. "
-            f"Batch all independent tool calls in the same turn.</override>\n"
-            f"  <mandatory_protocol>{description}</mandatory_protocol>\n"
-            f"</active_skill>"
-        )
 
-    def _build_ask_system_prompt(
-        self,
-        context: dict,
-        previous_context: dict = None,
-        conversation_history: list = None,
-        skill=None,
-        context_result=None,
-    ) -> str:
-        """Build the single-shot ask prompt from cached or fresh context."""
-        if context_result is not None:
-            # Daemon callers pass a cached ContextualiserResult so prompt
-            # construction does not repeat shell history and project scans.
-            base = build_ask_prompt(context_result)
-        else:
-            base = build_prompt(
-                mode="ask",
-                os_name=context['os_name'],
-                shell=context['shell'],
-                cwd=str(context['cwd']),
-                session_context=previous_context,
-            )
-        if conversation_history:
-            base += "\n\n" + self._format_conversation_history_xml(conversation_history)
-        if skill:
-            # Prepend skill block so it precedes base instructions
-            base = self._build_skill_xml(skill) + "\n\n" + base
-        return base
+def _preview(output: str) -> str:
+    """Shorten tool output for the user-facing accountability list."""
+    if len(output) > PREVIEW_CHARS:
+        return output[:PREVIEW_CHARS] + "..."
+    return output
 
-    def _build_ask_step_prompt(
-        self,
-        question: str,
-        step_number: int,
-        max_steps: int,
-        context: dict,
-        previous_context: dict = None,
-        conversation_history: list = None,
-        skill=None,
-        prior_observations: list = None,
-        context_result=None,
-    ) -> str:
-        """
-        Build prompt for multi-step reasoning (base prompt only, step context added via messages).
 
-        Uses existing context infrastructure for consistency with run/ask modes.
-        Includes base context, conversation history, and multi-step instructions.
-        Step-specific metadata is NOT included here - it's added as user messages.
+def _assistant_entry(message, tool_calls) -> dict:
+    """Serialize an assistant turn and its tool calls for the next request."""
+    return {
+        "role": "assistant",
+        "content": _message_text(message),
+        "tool_calls": [
+            {
+                "id": tool_call.id,
+                "type": "function",
+                "function": {
+                    "name": tool_call.function.name,
+                    "arguments": tool_call.function.arguments,
+                },
+            }
+            for tool_call in tool_calls
+        ],
+    }
 
-        Args:
-            question: The original question
-            step_number: Current step (unused, kept for compatibility)
-            max_steps: Total available steps
-            context: Execution context (cwd, os_name, shell)
-            previous_context: Optional previous command context
-            conversation_history: Optional conversation history
 
-        Returns:
-            Base system prompt for multi-step reasoning
-        """
-        if context_result is not None:
-            base_prompt = build_ask_prompt(context_result)
-        else:
-            from codedjinn.context import contextualise
+def _tool_reply(tool_call, content: str) -> dict:
+    return {"role": "tool", "content": content, "tool_call_id": tool_call.id}
 
-            ctx = contextualise(
-                os_name=context['os_name'],
-                shell=context['shell'],
-                cwd=str(context['cwd']),
-                session_context=previous_context,
-            )
-            base_prompt = build_ask_prompt(ctx)
 
-        # Skill block leads the prompt so it precedes all other instructions
-        sections = []
-        if skill:
-            sections.append(self._build_skill_xml(skill))
-        sections.append(base_prompt)
+def _truncated_answer(message) -> str:
+    """Recover the longest answer text from a reply cut off at the token limit.
 
-        # Conversation history section
-        if conversation_history:
-            sections.append(self._format_conversation_history_xml(conversation_history))
+    The answer is either plain content or the "answer" string inside a
+    truncated finish_reasoning payload; the latter is JSON-unescaped.
+    """
+    candidates = [_message_text(message)]
+    for tool_call in message.tool_calls or []:
+        if tool_call.function.name == "finish_reasoning":
+            candidates.append(_partial_json_answer(tool_call.function.arguments or ""))
+    return max(candidates, key=len).strip()
 
-        if prior_observations:
-            sections.append(self._format_observations_xml(prior_observations))
 
-        # Multi-step reasoning context
-        sections.append(f"""<multi_step_reasoning>
-Original question: {question}
-Mode: Multi-step reasoning with up to {max_steps} steps
-Progress tracking: Step context will be provided as the conversation progresses
-</multi_step_reasoning>""")
-
-        # Tool instructions for multi-step
-        skill_note = " Follow the active_skill mandatory_protocol above." if skill else ""
-        sections.append(f"""<multi_step_instructions>
-- Answer directly when existing context is enough.
-- For broad file/content searches, use execute_observe_command with `rg` before reading files.
-- Use read_file only for specific files that need inspection.
-- Use finish_reasoning as soon as you can answer; you do not need to spend every step.
-- Stay focused on the original question and keep each command narrow.
-- You can reference previous commands in conversation_history for additional context{skill_note}
-</multi_step_instructions>""")
-
-        return "\n".join(sections)
-
-    def _format_conversation_history_xml(self, conversation_history: list) -> str:
-        """
-        Format conversation history into XML section for prompt.
-
-        Args:
-            conversation_history: List of dicts with 'command', 'output', 'exit_code'
-
-        Returns:
-            XML-formatted conversation history section
-        """
-        if not conversation_history:
-            return ""
-
-        lines = ["<conversation_history>"]
-        lines.append("  <!-- Previous commands from this session -->")
-
-        for i, exchange in enumerate(conversation_history, 1):
-            command = exchange.get('command', '')
-            output = exchange.get('output', '')
-            exit_code = exchange.get('exit_code', 0)
-
-            # Escape XML special characters using utility function
-            safe_command = escape_xml_content(command)
-            safe_output = escape_xml_content(output)
-
-            lines.append(f"  <exchange number=\"{i}\">")
-            lines.append(f"    <command>{safe_command}</command>")
-            lines.append(f"    <exit_code>{exit_code}</exit_code>")
-            lines.append(f"    <output>{safe_output}</output>")
-            lines.append(f"  </exchange>")
-
-        lines.append("</conversation_history>")
-        return "\n".join(lines)
-
-    def _get_tool_schema(self, context: dict) -> list[dict]:
-        """Get tool schema for run mode (delegates to registry)."""
-        return build_mistral_tool_schema(
-            os_name=context['os_name'],
-            shell=context['shell']
-        )
-
-    def _get_ask_tools(self) -> list[dict]:
-        """Get tool schema for ask mode (delegates to registry)."""
-        return build_ask_tool_schema()
+def _partial_json_answer(arguments: str) -> str:
+    """Decode the "answer" value of possibly truncated JSON arguments."""
+    match = PARTIAL_ANSWER_PATTERN.search(arguments)
+    if not match:
+        return ""
+    body = DANGLING_UNICODE_ESCAPE.sub("", match.group(1))
+    try:
+        return json.loads(f'"{body}"')
+    except json.JSONDecodeError:
+        return body

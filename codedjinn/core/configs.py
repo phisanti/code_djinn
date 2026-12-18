@@ -19,8 +19,10 @@ class ModelConfig:
     provider: str
     model: str
     api_key: str
-    temperature: float = 0.2
-    max_tokens: int = 512
+    # None means "omit from the request": some models (e.g. reasoning models)
+    # reject an explicit temperature, and each call site has its own token cap.
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
     timeout: int = 30
 
 
@@ -49,6 +51,28 @@ def load_raw_config(path: Path = CONFIG_PATH) -> Dict[str, str]:
     return data
 
 
+API_KEY_NAMES = {
+    "mistralai": "mistral_api_key",
+    "gemini": "gemini_api_key",
+    "deepinfra": "deepinfra_api_token",
+}
+
+
+def get_api_key(raw: Dict[str, str]) -> str:
+    """Return the API key for the configured provider, or "" when absent."""
+    provider = raw.get("llm_provider", "").strip().lower()
+    return raw.get(API_KEY_NAMES.get(provider, ""), "").strip()
+
+
+def _first_number(raw: Dict[str, str], *keys: str) -> Optional[float]:
+    """Return the first non-empty value among keys as a float, else None."""
+    for key in keys:
+        value = raw.get(key)
+        if value is not None and str(value).strip() != "":
+            return float(value)
+    return None
+
+
 def _get_bool(raw: Dict[str, str], key: str, default: bool = False) -> bool:
     value = raw.get(key, "")
     if isinstance(value, bool):
@@ -70,22 +94,15 @@ def get_model_config(raw: Optional[Dict[str, str]] = None) -> ModelConfig:
     if not provider or not model:
         raise ValueError("Missing LLM provider or model in configuration.")
 
-    api_key_map = {
-        "mistralai": "mistral_api_key",
-        "gemini": "gemini_api_key",
-        "deepinfra": "deepinfra_api_token",
-    }
-    key_name = api_key_map.get(provider)
-    api_key = raw.get(key_name or "", "").strip()
+    api_key = get_api_key(raw)
     if not api_key:
         raise ValueError(
-            f"Missing API key for provider '{provider}'. Expected key '{key_name}'."
+            f"Missing API key for provider '{provider}'. "
+            f"Expected key '{API_KEY_NAMES.get(provider)}'."
         )
 
-    temperature = float(raw.get("agent_temperature", raw.get("temperature", 0.2) or 0.2))
-    max_tokens = int(
-        float(raw.get("agent_max_tokens", raw.get("max_tokens", 512) or 512))
-    )
+    temperature = _first_number(raw, "agent_temperature", "temperature")
+    max_tokens = _first_number(raw, "agent_max_tokens", "max_tokens")
     timeout_env = os.environ.get("CODEDJINN_AGENT_TIMEOUT_S") or os.environ.get("CODEDJINN_LLM_TIMEOUT_S")
     if timeout_env is not None and str(timeout_env).strip() != "":
         timeout = int(float(timeout_env))
@@ -97,7 +114,7 @@ def get_model_config(raw: Optional[Dict[str, str]] = None) -> ModelConfig:
         model=model,
         api_key=api_key,
         temperature=temperature,
-        max_tokens=max_tokens,
+        max_tokens=int(max_tokens) if max_tokens is not None else None,
         timeout=timeout,
     )
 
