@@ -23,7 +23,7 @@ dependencies = [
 process-title = ["setproctitle>=1.3.0"]
 
 [project.scripts]
-code-djinn = "codedjinn.ui.cli:run"
+code-djinn = "codedjinn.ui.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["codedjinn*"]

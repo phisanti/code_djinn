@@ -2,6 +2,11 @@
 
 Simple, human-readable protocol for communication between CLI client and daemon.
 
+Framing: each message is one line of JSON terminated by MESSAGE_DELIMITER.
+json.dumps escapes newlines inside strings, so the delimiter never appears
+within a message and readers can take everything up to it as one message,
+however many socket reads that spans.
+
 Request format:
     {
         "command": "run" | "ask" | "health" | "shutdown",
@@ -28,6 +33,12 @@ Performance: JSON serialization is ~0.1ms for typical payloads.
 import json
 from typing import Any, Dict, Optional
 
+MESSAGE_DELIMITER = b"\n"
+
+# Upper bound for one message; sized for queries and session output, far
+# above anything the CLI sends (output is trimmed to ~2KB before saving).
+MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+
 
 def serialize_request(
     command: str,
@@ -50,7 +61,7 @@ def serialize_request(
         options: Additional options dict
         
     Returns:
-        UTF-8 encoded JSON bytes
+        UTF-8 encoded JSON line
     """
     request = {
         "command": command,
@@ -61,7 +72,7 @@ def serialize_request(
         "skill_data": skill_data,
         "options": options or {},
     }
-    return json.dumps(request).encode("utf-8")
+    return json.dumps(request).encode("utf-8") + MESSAGE_DELIMITER
 
 
 def deserialize_request(data: bytes) -> Dict[str, Any]:
@@ -94,14 +105,14 @@ def serialize_response(
         error: Error message if status is "error"
         
     Returns:
-        UTF-8 encoded JSON bytes
+        UTF-8 encoded JSON line
     """
     response = {
         "status": status,
         "result": result,
         "error": error,
     }
-    return json.dumps(response).encode("utf-8")
+    return json.dumps(response).encode("utf-8") + MESSAGE_DELIMITER
 
 
 def deserialize_response(data: bytes) -> Dict[str, Any]:

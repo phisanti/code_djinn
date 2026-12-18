@@ -12,16 +12,17 @@ Usage:
         ...
 """
 
-import json
 import os
 import socket
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from codedjinn.daemon.protocol import (
+    MAX_MESSAGE_BYTES,
     serialize_request,
     deserialize_response,
 )
@@ -32,21 +33,16 @@ def get_socket_path() -> Path:
     return Path.home() / ".config/codedjinn/daemon.sock"
 
 
-def get_pid_path() -> Path:
-    """Get default PID file path."""
-    return Path.home() / ".config/codedjinn/daemon.pid"
-
-
 class DaemonClient:
     """
     Lightweight client for daemon communication.
-    
+
     Designed for minimal overhead:
     - Uses stdlib socket (no external deps)
     - Simple JSON protocol
     - Fast connection check
     """
-    
+
     def __init__(
         self,
         socket_path: Optional[Path] = None,
@@ -54,18 +50,18 @@ class DaemonClient:
     ):
         """
         Initialize client.
-        
+
         Args:
             socket_path: Path to Unix socket
             timeout: Socket timeout in seconds
         """
         self.socket_path = socket_path or get_socket_path()
         self.timeout = timeout
-    
+
     def is_daemon_running(self) -> bool:
         """
         Check if daemon is running and healthy.
-        
+
         Returns True if:
         1. Socket file exists
         2. Can connect to socket
@@ -73,52 +69,37 @@ class DaemonClient:
         """
         if not self.socket_path.exists():
             return False
-        
-        try:
-            response = self._send_request(
-                command="health",
-                timeout=2.0,  # Quick timeout for health check
-            )
-            return response.get("status") == "ok"
-        except (ConnectionRefusedError, socket.timeout, OSError):
-            return False
-    
+
+        response = self._send_request(
+            command="health",
+            timeout=2.0,  # Quick timeout for health check
+        )
+        return response.get("status") == "ok"
+
     def ensure_daemon_running(self, auto_start: bool = True) -> bool:
         """
         Ensure daemon is running, optionally auto-starting it.
-        
+
         Args:
             auto_start: If True, start daemon if not running
-            
+
         Returns:
             True if daemon is running (or was started)
         """
         if self.is_daemon_running():
             return True
-        
+
         if not auto_start:
             return False
-        
-        # Clean up stale PID file
-        pid_path = get_pid_path()
-        if pid_path.exists():
-            try:
-                pid = int(pid_path.read_text().strip())
-                # Check if process exists
-                os.kill(pid, 0)
-            except (ValueError, ProcessLookupError, PermissionError):
-                # Stale PID file - remove it
-                pid_path.unlink(missing_ok=True)
-                if self.socket_path.exists():
-                    self.socket_path.unlink(missing_ok=True)
-        
-        # Start daemon
+
+        # Stale socket/PID files are the server's business: it holds a lock on
+        # the PID file and only replaces a socket nobody answers on.
         return self._start_daemon()
-    
+
     def _start_daemon(self) -> bool:
         """
         Start the daemon in background.
-        
+
         Returns True if daemon started successfully.
         """
         # Use subprocess to start daemon with --daemonize
@@ -129,6 +110,8 @@ class DaemonClient:
                     "-m",
                     "codedjinn.daemon.server",
                     "--daemonize",
+                    "--socket-path",
+                    str(self.socket_path),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -136,33 +119,31 @@ class DaemonClient:
             )
         except Exception:
             return False
-        
+
         # Wait for daemon to be ready (max 5 seconds)
         for _ in range(50):
             time.sleep(0.1)
             if self.is_daemon_running():
                 return True
-        
+
         return False
-    
+
     def run(
         self,
         query: str,
         cwd: Optional[str] = None,
         session_name: str = "default",
         no_context: bool = False,
-        verbose: bool = False,
     ) -> Tuple[bool, Dict[str, Any]]:
         """
         Send 'run' command to daemon.
-        
+
         Args:
             query: Natural language query
             cwd: Current working directory
             session_name: Session name
-            no_context: Ignore previous context
-            verbose: Verbose output
-            
+            no_context: Ignore previous context (and clear the session)
+
         Returns:
             (success, result_dict)
             result_dict has 'command' key on success, 'error' on failure
@@ -174,15 +155,14 @@ class DaemonClient:
             session_name=session_name,
             options={
                 "no_context": no_context,
-                "verbose": verbose,
             },
         )
-        
+
         if response.get("status") == "ok":
             return True, response.get("result", {})
         else:
             return False, {"error": response.get("error", "Unknown error")}
-    
+
     def ask(
         self,
         query: str,
@@ -194,27 +174,20 @@ class DaemonClient:
     ) -> Tuple[bool, Dict[str, Any]]:
         """
         Send 'ask' command to daemon.
-        
+
         Args:
             query: Question about previous output
             cwd: Current working directory
             session_name: Session name
-            no_context: Ignore previous context
+            no_context: Ignore previous context (and clear the session)
             steps: Number of reasoning steps (0=single-shot, 1-5=multi-step)
-            
+            skill: Resolved SkillConfig, sent as its fields
+
         Returns:
             (success, result_dict)
             result_dict has 'response' key on success, 'error' on failure
         """
-        skill_data = None
-        if skill is not None:
-            skill_data = {
-                "name": skill.name,
-                "title": skill.title,
-                "steps": skill.steps,
-                "extra_commands": skill.extra_commands,
-                "description": skill.description,
-            }
+        skill_data = asdict(skill) if skill is not None else None
         effective_steps = steps or (skill.steps if skill else 0)
         ask_timeout = max(self.timeout, effective_steps * 45.0) if effective_steps > 1 else self.timeout
         response = self._send_request(
@@ -229,12 +202,12 @@ class DaemonClient:
             },
             timeout=ask_timeout,
         )
-        
+
         if response.get("status") == "ok":
             return True, response.get("result", {})
         else:
             return False, {"error": response.get("error", "Unknown error")}
-    
+
     def save_session(
         self,
         session_name: str,
@@ -244,7 +217,7 @@ class DaemonClient:
     ) -> bool:
         """
         Save session to daemon's in-memory storage.
-        
+
         This is called after command execution to update the session
         for the next 'ask' or 'run' command.
         """
@@ -258,33 +231,27 @@ class DaemonClient:
             },
         )
         return response.get("status") == "ok"
-    
+
     def health(self) -> Optional[Dict[str, Any]]:
         """
         Get daemon health and stats.
-        
+
         Returns stats dict or None if daemon not running.
         """
-        try:
-            response = self._send_request(command="health", timeout=2.0)
-            if response.get("status") == "ok":
-                return response.get("result")
-        except (ConnectionRefusedError, socket.timeout, OSError):
-            pass
+        response = self._send_request(command="health", timeout=2.0)
+        if response.get("status") == "ok":
+            return response.get("result")
         return None
-    
+
     def shutdown(self) -> bool:
         """
         Request daemon shutdown.
-        
+
         Returns True if shutdown was acknowledged.
         """
-        try:
-            response = self._send_request(command="shutdown", timeout=5.0)
-            return response.get("status") == "ok"
-        except (ConnectionRefusedError, socket.timeout, OSError):
-            return False
-    
+        response = self._send_request(command="shutdown", timeout=5.0)
+        return response.get("status") == "ok"
+
     def _send_request(
         self,
         command: str,
@@ -297,69 +264,50 @@ class DaemonClient:
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Send request to daemon and return response.
-        
-        Raises:
-            ConnectionRefusedError: If daemon not running
-            socket.timeout: If request times out
-            OSError: Other socket errors
+        Send request to daemon and return its response.
+
+        Never raises for transport problems: a refused connection, timeout,
+        or dropped or garbled reply comes back as an error response, so
+        callers can fall back to direct mode.
         """
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout or self.timeout)
-        
+        request_data = serialize_request(
+            command=command,
+            query=query,
+            cwd=cwd,
+            session_name=session_name,
+            steps=steps,
+            skill_data=skill_data,
+            options=options,
+        )
         try:
-            sock.connect(str(self.socket_path))
-            
-            # Send request
-            request_data = serialize_request(
-                command=command,
-                query=query,
-                cwd=cwd,
-                session_name=session_name,
-                steps=steps,
-                skill_data=skill_data,
-                options=options,
-            )
-            sock.sendall(request_data)
-            
-            # Receive response (up to 1MB)
-            chunks = []
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                # Check if we got a complete JSON response
-                try:
-                    data = b"".join(chunks)
-                    return deserialize_response(data)
-                except json.JSONDecodeError:
-                    continue
-            
-            if not chunks:
-                return {"status": "error", "error": "Empty response"}
-            
-            return deserialize_response(b"".join(chunks))
-            
-        finally:
-            sock.close()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout or self.timeout)
+                sock.connect(str(self.socket_path))
+                sock.sendall(request_data)
+                with sock.makefile("rb") as stream:
+                    line = stream.readline(MAX_MESSAGE_BYTES)
+            if not line:
+                return {"status": "error", "error": "Empty response from daemon"}
+            return deserialize_response(line)
+        except (OSError, ValueError) as e:
+            return {"status": "error", "error": f"Daemon request failed: {e}"}
 
 
 def is_daemon_enabled() -> bool:
     """
     Check if daemon mode is enabled.
-    
+
     Daemon is DISABLED if:
     - CODEDJINN_NO_DAEMON=1 environment variable is set
     - Running on Windows (Unix sockets not available)
-    
+
     Returns:
         True if daemon mode should be used
     """
     if os.environ.get("CODEDJINN_NO_DAEMON", "").lower() in ("1", "true", "yes"):
         return False
-    
+
     if sys.platform == "win32":
         return False
-    
+
     return True
