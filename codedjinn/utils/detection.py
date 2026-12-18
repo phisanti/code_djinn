@@ -8,7 +8,7 @@ Only imported during configuration setup, not runtime.
 import os
 import platform
 import shutil
-from typing import Optional, Tuple
+from typing import Tuple
 
 
 def detect_os() -> Tuple[str, str]:
