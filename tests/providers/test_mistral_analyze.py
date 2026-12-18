@@ -1,7 +1,39 @@
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from codedjinn.core.configs import ModelConfig
 from codedjinn.providers.mistral import MistralAgent
+
+
+def _text_response(content: str) -> Mock:
+    message = Mock(content=content, tool_calls=None)
+    return Mock(choices=[Mock(message=message, finish_reason="stop")])
+
+
+def test_from_config_sends_configured_request_options() -> None:
+    """Configured temperature, max_tokens and timeout reach every request."""
+    fake_client = Mock()
+    fake_client.chat.complete = Mock(return_value=_text_response("ok"))
+    config = ModelConfig(
+        provider="mistralai",
+        model="mistral-5-nano",
+        api_key="test",
+        temperature=0.7,
+        max_tokens=64,
+        timeout=12,
+    )
+
+    agent = MistralAgent.from_config(config, client=fake_client)
+    agent.analyze(
+        "Summarize the previous output",
+        context={"cwd": Path.cwd(), "os_name": "macOS", "shell": "zsh"},
+    )
+
+    _, kwargs = fake_client.chat.complete.call_args
+    assert kwargs["model"] == "mistral-5-nano"
+    assert kwargs["temperature"] == 0.7
+    assert kwargs["max_tokens"] == 64
+    assert kwargs["timeout_ms"] == 12000
 
 
 def test_mistral_analyze_answers_directly_when_no_tool_needed() -> None:
@@ -30,7 +62,7 @@ def test_mistral_analyze_answers_directly_when_no_tool_needed() -> None:
     _, kwargs = fake_client.chat.complete.call_args
     assert "tools" in kwargs
     assert kwargs["tool_choice"] == "auto"
-    assert kwargs["temperature"] == 0.3
+    assert "temperature" not in kwargs
     assert kwargs["max_tokens"] == 1200
 
 

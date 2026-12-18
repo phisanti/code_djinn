@@ -64,7 +64,7 @@ def _setup_agent_and_context() -> Tuple:
         )
 
     try:
-        agent = MistralAgent(api_key=model_config.api_key, model=model_config.model)
+        agent = MistralAgent.from_config(model_config)
     except Exception as e:
         typer.echo(f"Error initializing agent: {e}", err=True)
         raise typer.Exit(1)

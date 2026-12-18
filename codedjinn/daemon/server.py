@@ -233,12 +233,11 @@ class DaemonServer:
             )
             
             # Create agent with pre-initialized client
+            from codedjinn.core.configs import get_model_config
             from codedjinn.providers.mistral import MistralAgent
-            
-            model = self.state.config.get("llm_model", "mistral-small-latest")
-            agent = MistralAgent(
-                api_key=None,  # Not used when client is provided
-                model=model,
+
+            agent = MistralAgent.from_config(
+                get_model_config(self.state.config),
                 client=self.state.mistral_client,  # Pre-initialized!
             )
             
@@ -292,12 +291,11 @@ class DaemonServer:
                 conversation_history = self.state.get_conversation_history(session_name)
             
             # Create agent
+            from codedjinn.core.configs import get_model_config
             from codedjinn.providers.mistral import MistralAgent
-            
-            model = self.state.config.get("llm_model", "mistral-small-latest")
-            agent = MistralAgent(
-                api_key=None,
-                model=model,
+
+            agent = MistralAgent.from_config(
+                get_model_config(self.state.config),
                 client=self.state.mistral_client,
             )
             

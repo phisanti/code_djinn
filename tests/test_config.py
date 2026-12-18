@@ -58,6 +58,20 @@ class TestConfigManager(unittest.TestCase):
         self.assertEqual(model_config.provider, "deepinfra")
         self.assertEqual(model_config.model, "QwQ-32B-Preview")
         self.assertEqual(model_config.api_key, "valid_token")
+        # Unconfigured sampling options stay unset so requests omit them.
+        self.assertIsNone(model_config.temperature)
+        self.assertIsNone(model_config.max_tokens)
+
+    def test_get_model_config_parses_configured_sampling(self):
+        model_config = get_model_config({
+            "llm_provider": "mistralai",
+            "llm_model": "mistral-small-latest",
+            "mistral_api_key": "key",
+            "agent_temperature": "0.5",
+            "max_tokens": "800",
+        })
+        self.assertEqual(model_config.temperature, 0.5)
+        self.assertEqual(model_config.max_tokens, 800)
 
     def test_get_model_config_missing_provider_or_model_raises(self):
         with self.assertRaises(ValueError):

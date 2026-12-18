@@ -4,6 +4,7 @@ import json
 from typing import Optional, TYPE_CHECKING
 
 from codedjinn.core.client_cache import get_cached_client
+from codedjinn.core.configs import ModelConfig
 from codedjinn.providers.ask_helpers import (
     format_observations_for_synthesis,
     format_observations_xml,
@@ -46,7 +47,10 @@ class MistralAgent:
         api_key: Optional[str] = None,
         model: str = "mistral-small-latest",
         use_cache: bool = True,
-        client: Optional["Mistral"] = None
+        client: Optional["Mistral"] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ):
         """
         Initialize Mistral agent.
@@ -56,8 +60,16 @@ class MistralAgent:
             model: Model identifier (default: mistral-small-latest)
             use_cache: Use client caching for performance (default: True)
             client: Pre-initialized Mistral client (for daemon mode)
+            temperature: Sampling temperature; None omits it from requests
+                (reasoning models reject explicit values)
+            max_tokens: Token cap overriding each call's default; None keeps
+                the per-call defaults
+            timeout: Per-request timeout in seconds; None uses the SDK default
         """
         self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.timeout = timeout
 
         if client:
             # Daemon mode: use pre-initialized client (fastest)
@@ -69,6 +81,37 @@ class MistralAgent:
             # Testing mode: fresh client (slowest)
             from mistralai import Mistral
             self.client = Mistral(api_key=api_key)
+
+    @classmethod
+    def from_config(
+        cls, config: ModelConfig, client: Optional["Mistral"] = None
+    ) -> "MistralAgent":
+        """Create an agent honouring the configured model, sampling and timeout."""
+        return cls(
+            api_key=config.api_key,
+            model=config.model,
+            client=client,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            timeout=config.timeout,
+        )
+
+    def _complete(self, messages: list, max_tokens: int, **kwargs):
+        """Send one chat completion with the agent's request options.
+
+        Temperature is only sent when configured, and the configured
+        max_tokens overrides the call-site default.
+        """
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
+        if self.timeout:
+            kwargs["timeout_ms"] = int(self.timeout * 1000)
+        return self.client.chat.complete(
+            model=self.model,
+            messages=messages,
+            max_tokens=self.max_tokens or max_tokens,
+            **kwargs,
+        )
 
     def generate_command(
         self,
@@ -102,16 +145,14 @@ class MistralAgent:
         tools = self._get_tool_schema(context)
 
         # Single LLM call with forced tool use
-        response = self.client.chat.complete(
-            model=self.model,
+        response = self._complete(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": query}
             ],
+            max_tokens=500,
             tools=tools,
             tool_choice="any",  # Force tool call
-            temperature=0.3,
-            max_tokens=500,
         )
 
         # Extract command from tool call
@@ -204,16 +245,14 @@ class MistralAgent:
 
         # Let the model answer directly when context is sufficient. Tool use
         # remains available for file/repository lookup questions.
-        response = self.client.chat.complete(
-            model=self.model,
+        response = self._complete(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": question},
             ],
+            max_tokens=1200,
             tools=self._get_ask_tools(),
             tool_choice="auto",
-            temperature=0.3,
-            max_tokens=1200,
         )
 
         message = response.choices[0].message
@@ -378,13 +417,11 @@ class MistralAgent:
             messages.append({"role": "user", "content": step_context})
 
             # Call LLM with accumulated conversation history
-            response = self.client.chat.complete(
-                model=self.model,
+            response = self._complete(
                 messages=messages,  # Full conversation history
+                max_tokens=2048,
                 tools=self._get_ask_tools(),
                 tool_choice="auto",  # Model decides when to use tools
-                temperature=0.3,
-                max_tokens=2048,
             )
 
             choice = response.choices[0]
@@ -565,12 +602,10 @@ Gathered information:
 Please provide your answer based on this evidence."""
 
         try:
-            response = self.client.chat.complete(
-                model=self.model,
+            response = self._complete(
                 messages=[
                     {"role": "user", "content": synthesis_prompt}
                 ],
-                temperature=0.3,
                 max_tokens=1200,
             )
 
@@ -622,12 +657,7 @@ Please provide your answer based on this evidence."""
             }
         ]
 
-        response = self.client.chat.complete(
-            model=self.model,
-            messages=messages,
-            temperature=0.3,
-            max_tokens=1200,
-        )
+        response = self._complete(messages=messages, max_tokens=1200)
 
         return response.choices[0].message
 
