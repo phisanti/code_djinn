@@ -346,7 +346,7 @@ class DaemonServer:
         answer = response_data.get("answer", "")
 
         # Save ask result to session for continuity
-        if not request.get("options", {}).get("no_context", False):
+        if answer.strip() and not request.get("options", {}).get("no_context", False):
             self.state.save_session(
                 session_name=request.get("session_name", "default"),
                 command=f"ask: {query}",

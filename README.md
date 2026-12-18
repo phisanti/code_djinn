@@ -90,7 +90,7 @@ code-djinn ask "list python files" --no-context
 code-djinn run "list python files" --no-context
 ```
 
-Ask mode can read files, run safe observation commands (`rg`, `ps`, `pgrep`, `lsof`, `netstat`, `git log`, etc.), and search code — without executing any destructive commands. The default is fast single-shot mode (`--steps 0`); use `--steps N` or `--step N` for multi-step investigation.
+Ask mode can read files, run safe observation commands (`rg`, `ps`, `pgrep`, `lsof`, `netstat`, `git log`, etc.), and search code — without executing any destructive commands. The default is a 3-step investigation; use `--steps 0` for a fast single tool call, or `--steps N` (`--step N`) for more steps. Skills keep their own step budget.
 
 ### Daemon Management
 
@@ -148,8 +148,8 @@ code-djinn run "your request" --add-context src/main.py # Include files
 code-djinn ask "your question"             # Analyze output, read files, observe processes
 code-djinn ask "your question" -v          # Verbose output
 code-djinn ask "your question" --no-context # Ignore previous context
-code-djinn ask "your question" --steps 3   # Multi-step investigation
-code-djinn ask "your question" --step 3    # Same as --steps 3
+code-djinn ask "your question" --steps 0   # Fast single tool call (default: 3 steps)
+code-djinn ask "your question" --step 6    # Same as --steps 6
 code-djinn ask "/search your question"     # Activate a reusable skill
 
 # Daemon management
