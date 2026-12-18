@@ -72,3 +72,23 @@ def test_empty_answer_is_not_saved_to_session(monkeypatch):
     cli._answer("q", None, 0, no_context=False, verbose=False, no_daemon=True)
 
     session.save.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "steps, skill_steps, expected",
+    [(None, None, cli.DEFAULT_ASK_STEPS), (0, None, 0), (5, None, 5), (None, 4, 4), (1, 4, 1)],
+)
+def test_ask_step_budget(monkeypatch, steps, skill_steps, expected):
+    seen = {}
+    skill = SimpleNamespace(name="s", steps=skill_steps, extra_commands=[]) if skill_steps else None
+    monkeypatch.setattr(cli, "_resolve_skill", lambda q: (q, skill))
+    def fake_answer(query, skill, steps, *rest):
+        seen["steps"] = steps
+        return {"answer": "ok"}
+
+    monkeypatch.setattr(cli, "_answer", fake_answer)
+    monkeypatch.setattr(cli, "_print_answer", lambda answer: None)
+
+    cli.ask("q", verbose=False, no_context=False, steps=steps, no_daemon=False)
+
+    assert seen["steps"] == expected

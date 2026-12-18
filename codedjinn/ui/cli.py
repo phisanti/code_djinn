@@ -15,6 +15,10 @@ from codedjinn.providers.mistral import MistralAgent
 from codedjinn.tools.exec_shell import execute_command
 from codedjinn.tools.output_trimmer import trim_output
 
+# Multi-step by default: single-shot answers from one tool call were too often
+# grounded in the wrong command (e.g. a bare `ls` for a depth-2 tree).
+DEFAULT_ASK_STEPS = 3
+
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
@@ -269,27 +273,33 @@ def ask(
     query: str = typer.Argument(..., help="Question about previous command output"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed output"),
     no_context: bool = typer.Option(False, "--no-context", help="Ignore previous context"),
-    steps: int = typer.Option(0, "--steps", "--step", min=0, max=10, help="Reasoning steps (0-10, default 0=fast, use --steps 3 for multi-step)"),
+    steps: Optional[int] = typer.Option(None, "--steps", "--step", min=0, max=10, help=f"Reasoning steps (0-10, default {DEFAULT_ASK_STEPS}; 0 = fast single tool call)"),
     no_daemon: bool = typer.Option(False, "--no-daemon", help="Force direct mode (no daemon)"),
 ) -> None:
     """
     Ask a question about the previous command output (no execution).
 
-    Single-shot mode (default):
+    Multi-step reasoning (default, 3 steps):
         code-djinn ask "what files were modified?"
 
-    Multi-step reasoning (new):
-        code-djinn ask "explain the error" --steps 3 -v
+    Fast single tool call:
+        code-djinn ask "what files were modified?" --steps 0
 
-    Can read files from disk to provide better context (when using steps > 0).
+    More steps for harder questions:
+        code-djinn ask "explain the error" --steps 6 -v
 
     Skill directives (leading /skill tokens):
         code-djinn ask "/search where is the auth middleware?"
     """
     query, skill = _resolve_skill(query)
-    # steps=0 means fast single-shot ask. Skills can raise that budget, while
-    # an explicit --steps/--step value always wins over the skill default.
-    effective_steps = steps if steps > 0 else (skill.steps if skill else 0)
+    # An explicit --steps/--step wins (0 = fast single-shot); otherwise the
+    # skill's budget, else DEFAULT_ASK_STEPS.
+    if steps is not None:
+        effective_steps = steps
+    elif skill and skill.steps > 0:
+        effective_steps = skill.steps
+    else:
+        effective_steps = DEFAULT_ASK_STEPS
     if verbose and skill:
         typer.echo(f"[skill: {skill.name} - steps={skill.steps}, extra_commands={skill.extra_commands}]", err=True)
 
@@ -302,7 +312,7 @@ def ask(
 
 EMPTY_ANSWER_MESSAGE = (
     "No answer: the model returned no text (it may have spent its token budget "
-    "thinking). Try rephrasing, or use --steps 3."
+    "thinking). Try rephrasing, or use more --steps."
 )
 
 
