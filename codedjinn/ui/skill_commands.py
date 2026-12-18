@@ -18,7 +18,9 @@ SKILL.md format:
     Strategy description in markdown.
 """
 
+import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -28,7 +30,8 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from codedjinn.skills import SKILL_FILENAME, SKILLS_DIR
+from codedjinn.skills import SKILL_FILENAME, SKILLS_DIR, load_all_skill_names, load_skill
+from codedjinn.skills.loader import EXTRA_COMMANDS_REGISTRY
 
 console = Console()
 
@@ -70,8 +73,6 @@ def _skill_file(name: str) -> Path:
 # ---------------------------------------------------------------------------
 
 def _list_skills(name: str | None = None) -> None:
-    from codedjinn.skills.loader import load_all_skill_names, load_skill
-
     names = load_all_skill_names(SKILLS_DIR)
     if not names:
         console.print(
@@ -106,8 +107,6 @@ def _list_skills(name: str | None = None) -> None:
 # ---------------------------------------------------------------------------
 
 def _add_skill(name: str | None = None) -> None:
-    from codedjinn.skills.loader import EXTRA_COMMANDS_REGISTRY
-
     console.print(Panel.fit("[bold blue]New Skill[/bold blue]", title="add-skill"))
 
     if not name:
@@ -199,8 +198,6 @@ def _show_skill(name: str | None = None) -> None:
 # ---------------------------------------------------------------------------
 
 def _edit_skill(name: str | None = None) -> None:
-    import os
-
     sf = _skill_file(name)
     if not sf.exists():
         console.print(f"[red]Skill '{name}' not found.[/red]")
@@ -209,7 +206,7 @@ def _edit_skill(name: str | None = None) -> None:
     editor = os.environ.get("EDITOR", "vim")
     try:
         console.print(f"[dim]Opening {sf} with {editor}...[/dim]")
-        subprocess.run([editor, str(sf)], check=True)
+        subprocess.run([*shlex.split(editor), str(sf)], check=True)
         console.print("[green]✓ Skill updated[/green]")
     except subprocess.CalledProcessError:
         console.print(f"[red]Editor exited with an error: {editor}[/red]")
