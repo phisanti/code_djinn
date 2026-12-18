@@ -9,8 +9,9 @@ Detects project-specific context from the filesystem:
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, Dict, List
+from typing import Mapping, Optional, Dict, List
 import os
+import re
 import subprocess
 import time
 
@@ -24,6 +25,24 @@ class LocalProjectContext:
     git_status: Optional[str] = None         # "modified: 3 files, untracked: 1 file"
     key_files: List[str] = field(default_factory=list)  # ["Makefile", "docker-compose.yml", ...]
     makefile_commands: List[Dict[str, str]] = field(default_factory=list)  # [{"cmd": "install", "desc": "..."}]
+
+
+# Rule line: plain target name followed by ':' that is not an assignment
+# (':=', '::='). Variable assignments ('X = a:b', 'X ?= ...') and special
+# targets ('.PHONY') or pattern rules ('%.o') never match.
+_MAKE_TARGET = re.compile(r'^(\w[\w./-]*)[ \t]*:(?!:?=)(.*)$')
+
+
+def _in_git_repo(directory: str) -> bool:
+    """True if directory or any parent holds a .git entry (dir or worktree file)."""
+    path = os.path.abspath(directory)
+    while True:
+        if os.path.exists(os.path.join(path, '.git')):
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
 
 
 class ProjectDetector:
@@ -87,7 +106,7 @@ class ProjectDetector:
         # Detect all context
         context = LocalProjectContext(
             project_type=self._detect_project_type(directory),
-            virtual_env=self._detect_virtual_env(),
+            virtual_env=self._detect_virtual_env(directory),
             git_branch=self._detect_git_branch(directory),
             git_status=self._detect_git_status(directory),
             key_files=self._find_key_files(directory),
@@ -144,31 +163,37 @@ class ProjectDetector:
 
         return None
 
-    def _detect_virtual_env(self) -> Optional[str]:
+    def _detect_virtual_env(
+        self,
+        directory: str = ".",
+        env: Optional[Mapping[str, str]] = None,
+    ) -> Optional[str]:
         """
         Detect virtual environment.
 
         Returns formatted string: "active: name" or "inactive: name"
 
         Check order:
-        1. CONDA_DEFAULT_ENV environment variable
-        2. VIRTUAL_ENV environment variable
-        3. Directory existence: venv/, .venv/, env/
+        1. CONDA_DEFAULT_ENV in env
+        2. VIRTUAL_ENV in env
+        3. Directory existence in `directory`: venv/, .venv/, env/
+
+        Args:
+            directory: Project directory to look for venv folders in
+            env: Environment mapping (default: os.environ)
         """
-        # Check conda
-        conda_env = os.environ.get('CONDA_DEFAULT_ENV')
+        env = os.environ if env is None else env
+
+        conda_env = env.get('CONDA_DEFAULT_ENV')
         if conda_env:
             return f"active: {conda_env}"
 
-        # Check virtualenv
-        venv_path = os.environ.get('VIRTUAL_ENV')
+        venv_path = env.get('VIRTUAL_ENV')
         if venv_path:
-            venv_name = os.path.basename(venv_path)
-            return f"active: {venv_name}"
+            return f"active: {os.path.basename(venv_path)}"
 
-        # Check for inactive venv directories
         for venv_dir in ['venv', '.venv', 'env']:
-            if os.path.isdir(venv_dir):
+            if os.path.isdir(os.path.join(directory, venv_dir)):
                 return f"inactive: {venv_dir}"
 
         return None
@@ -180,8 +205,7 @@ class ProjectDetector:
         Command: git branch --show-current
         Timeout: 2 seconds
         """
-        git_dir = os.path.join(directory, '.git')
-        if not os.path.exists(git_dir):
+        if not _in_git_repo(directory):
             return None
 
         try:
@@ -206,13 +230,12 @@ class ProjectDetector:
 
         Command: git status --short
         Parse output to count:
-        - Modified files (lines starting with ' M' or 'M ')
+        - Changed files (every line except '??': staged, unstaged, deleted, ...)
         - Untracked files (lines starting with '??')
 
         Return: "modified: N files, untracked: M files" or "clean"
         """
-        git_dir = os.path.join(directory, '.git')
-        if not os.path.exists(git_dir):
+        if not _in_git_repo(directory):
             return None
 
         try:
@@ -230,8 +253,8 @@ class ProjectDetector:
 
                 # Count file types
                 lines = output.split('\n')
-                modified = sum(1 for line in lines if line.startswith((' M', 'M ', 'MM', 'AM', ' T')))
                 untracked = sum(1 for line in lines if line.startswith('??'))
+                modified = len(lines) - untracked
 
                 parts = []
                 if modified > 0:
@@ -266,7 +289,7 @@ class ProjectDetector:
 
         Returns: [{"cmd": "install", "desc": "Install dependencies"}, ...]
 
-        Skip special targets: ., $, %
+        Skips variable assignments and special targets (.PHONY, %.o, $(VAR)).
         """
         # Find Makefile (case-insensitive)
         makefile_path = None
@@ -294,37 +317,17 @@ class ProjectDetector:
                             current_comment = comment_text
                         continue
 
-                    # Check if line is a target (contains ':' but not '\t')
-                    if ':' in line and not line.startswith('\t') and not line.startswith(' '):
-                        # Extract target name (before ':')
-                        target_part = line.split(':')[0].strip()
-
-                        # Skip special targets
-                        if target_part.startswith(('.', '$', '%')):
-                            current_comment = None
-                            continue
-
-                        # Check for inline comment
-                        inline_comment = None
-                        if '#' in line:
-                            comment_part = line.split('#', 1)[1].strip()
-                            if comment_part:
-                                inline_comment = comment_part
-
-                        # Prefer inline comment over above-line comment
-                        description = inline_comment or current_comment or ""
-
-                        commands.append({
-                            "cmd": target_part,
-                            "desc": description
-                        })
-
-                        # Reset comment tracker
+                    target = _MAKE_TARGET.match(line)
+                    if not target:
                         current_comment = None
-                    else:
-                        # Non-target line, reset comment
-                        if not line_stripped.startswith('#'):
-                            current_comment = None
+                        continue
+
+                    inline_comment = target.group(2).partition('#')[2].strip()
+                    commands.append({
+                        "cmd": target.group(1),
+                        "desc": inline_comment or current_comment or "",
+                    })
+                    current_comment = None
 
         except (OSError, IOError, UnicodeDecodeError):
             # Silent error handling as per spec
