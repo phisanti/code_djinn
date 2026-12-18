@@ -17,7 +17,7 @@ from codedjinn.context.sources.shell import (
     ShellHistContext
 )
 from codedjinn.context.sources.files import (
-    get_file_context,
+    get_file_context_manager,
     FileContext
 )
 from codedjinn.context.parser import escape_xml_content
@@ -52,7 +52,6 @@ class ContextualiserResult:
         self._shellhist_xml = None
         self._project_xml = None
         self._session_xml = None
-        self._capabilities_xml = None
         self._file_xml = None
 
     @property
@@ -99,13 +98,6 @@ class ContextualiserResult:
         return self._session_xml
 
     @property
-    def capabilities_xml(self) -> str:
-        """Lazy-build Code Djinn capabilities XML."""
-        if self._capabilities_xml is None:
-            self._capabilities_xml = build_capabilities_xml()
-        return self._capabilities_xml
-
-    @property
     def file_xml(self) -> str:
         """Lazy-build file context XML."""
         if self._file_xml is None:
@@ -138,7 +130,8 @@ def contextualise(
         include_shellhist: Include shell history (default: True)
         include_localproject: Include project detection (default: True)
         include_files: Include user-added file context (default: True)
-        file_context: Pre-loaded file context (if None, will load from disk)
+        file_context: Pre-loaded file context with content (if None, loads
+            metadata and content from disk)
 
     Returns:
         ContextualiserResult with all assembled context
@@ -172,8 +165,8 @@ def contextualise(
             # Use pre-loaded file context (from daemon cache)
             file_ctx = file_context
         else:
-            # Load from disk (direct mode)
-            file_ctx = get_file_context()
+            # Load metadata and content from disk (direct mode)
+            file_ctx = get_file_context_manager().get_context_with_content()
 
     return ContextualiserResult(
         system_context=system_ctx,
@@ -199,7 +192,7 @@ def build_system_context_xml(system_ctx: SystemContext, cwd: str) -> str:
     return f"""<system_context>
   <os>{system_ctx.os_name}</os>
   <shell>{system_ctx.shell}</shell>
-  <working_directory>{cwd}</working_directory>
+  <working_directory>{escape_xml_content(cwd)}</working_directory>
 </system_context>"""
 
 
@@ -242,23 +235,23 @@ def build_localproject_context_xml(proj_ctx: LocalProjectContext) -> str:
 
     # Virtual environment
     if proj_ctx.virtual_env:
-        parts.append(f"  <virtual_env>{proj_ctx.virtual_env}</virtual_env>")
+        parts.append(f"  <virtual_env>{escape_xml_content(proj_ctx.virtual_env)}</virtual_env>")
 
     # Git repository info
     if proj_ctx.git_branch or proj_ctx.git_status:
         parts.append("  <git_repo>")
         if proj_ctx.git_branch:
-            parts.append(f"    <git_branch>{proj_ctx.git_branch}</git_branch>")
+            parts.append(f"    <git_branch>{escape_xml_content(proj_ctx.git_branch)}</git_branch>")
         if proj_ctx.git_status:
-            parts.append(f"    <git_status>{proj_ctx.git_status}</git_status>")
+            parts.append(f"    <git_status>{escape_xml_content(proj_ctx.git_status)}</git_status>")
         parts.append("  </git_repo>")
 
     # Makefile commands
     if proj_ctx.makefile_commands:
         parts.append("  <makefile_commands>")
         for cmd_dict in proj_ctx.makefile_commands:
-            cmd = cmd_dict['cmd']
-            desc = cmd_dict['desc']
+            cmd = escape_xml_content(cmd_dict['cmd'])
+            desc = escape_xml_content(cmd_dict['desc'])
             if desc:
                 parts.append(f"    <cmd>{cmd}: {desc}</cmd>")
             else:
@@ -277,7 +270,7 @@ def build_session_context_xml(session_ctx: Dict[str, Any]) -> str:
     Contains: Previous command + output + exit code
     Logic from prompts/context_builder.py:435-472
     """
-    command = session_ctx['command']
+    command = escape_xml_content(session_ctx['command'])
     exit_code = session_ctx['exit_code']
     output = session_ctx['output']
 
@@ -295,29 +288,6 @@ def build_session_context_xml(session_ctx: Dict[str, Any]) -> str:
 User may reference previous command ("that file", "the error", etc.)
   </usage_note>
 </session_context>"""
-
-
-def build_capabilities_xml() -> str:
-    """
-    Build <tool_capabilities> section explaining Code Djinn's commands.
-
-    This is shared between run and ask modes to avoid duplication.
-    """
-    return """<tool_capabilities>
-You are Code Djinn - a CLI tool with these commands:
-- code-djinn run "query": Generate and execute shell commands
-- code-djinn ask "query": Analyze previous command output (current mode in ask, not available in run)
-- code-djinn context add <files>: Add files to persistent context
-- code-djinn context list: Show files in context
-- code-djinn context drop <files>: Remove files from context
-- code-djinn context clear: Clear all file context
-- --no-context: Ignore previous command context
-- --no-confirm: Skip safety confirmation (run mode only)
-- --add-context <files>: Add files to context with this command
-
-Workflow: Each command captures output → next command can reference it via session_context.
-Files in <file_context> are user-added and persist until expiration.
-</tool_capabilities>"""
 
 
 def build_file_context_xml(file_ctx: FileContext) -> str:
@@ -343,8 +313,8 @@ def build_file_context_xml(file_ctx: FileContext) -> str:
 
     for file_entry in file_ctx.files:
         # File header with metadata
-        parts.append(f'  <file path="{file_entry.path}" '
-                     f'display="{file_entry.display_path}" '
+        parts.append(f'  <file path="{escape_xml_content(file_entry.path)}" '
+                     f'display="{escape_xml_content(file_entry.display_path)}" '
                      f'size="{file_entry.size_bytes}">')
 
         # Content in CDATA to handle special characters
