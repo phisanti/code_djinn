@@ -2,11 +2,9 @@
 
 import asyncio
 import os
-import socket
 import tempfile
-import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 pytest_plugins = ('pytest_asyncio',)
@@ -55,12 +53,13 @@ class TestDaemonClientServer:
     @pytest.mark.asyncio
     async def test_server_handles_health_request(self, temp_socket_path, mock_config):
         """Test that server responds to health check."""
-        with patch("codedjinn.core.configs.load_raw_config", return_value=mock_config):
+        with patch("codedjinn.daemon.server.load_raw_config", return_value=mock_config):
             with patch("mistralai.Mistral"):
                 from codedjinn.daemon.server import DaemonServer
                 
                 server = DaemonServer(
                     socket_path=temp_socket_path,
+                    pid_path=temp_socket_path.with_suffix(".pid"),
                     idle_timeout=0,  # Never timeout
                 )
                 
@@ -105,12 +104,13 @@ class TestDaemonClientServer:
     @pytest.mark.asyncio
     async def test_server_handles_shutdown_request(self, temp_socket_path, mock_config):
         """Test that server responds to shutdown request."""
-        with patch("codedjinn.core.configs.load_raw_config", return_value=mock_config):
+        with patch("codedjinn.daemon.server.load_raw_config", return_value=mock_config):
             with patch("mistralai.Mistral"):
                 from codedjinn.daemon.server import DaemonServer
                 
                 server = DaemonServer(
                     socket_path=temp_socket_path,
+                    pid_path=temp_socket_path.with_suffix(".pid"),
                     idle_timeout=0,
                 )
                 

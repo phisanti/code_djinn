@@ -1,13 +1,15 @@
 """Main CLI entry point - clean subcommand architecture with daemon support."""
 
-import sys
+import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import typer
 
+from codedjinn.context.sources.files import get_file_context_manager, parse_duration
 from codedjinn.core.configs import load_raw_config, get_model_config
 from codedjinn.core.policy import check_and_confirm
 from codedjinn.core.session import Session
+from codedjinn.daemon.client import DaemonClient, is_daemon_enabled
 from codedjinn.providers.mistral import MistralAgent
 from codedjinn.tools.exec_shell import execute_command
 from codedjinn.tools.output_trimmer import trim_output
@@ -18,21 +20,28 @@ app = typer.Typer(
     help="Code Djinn - Your AI shell command assistant.",
 )
 
+SESSION_NAME = "default"
+
 
 # ============================================================================
 # Daemon Mode Detection
 # ============================================================================
 
-def _should_use_daemon() -> bool:
-    """Check if we should use daemon mode."""
-    from codedjinn.daemon.client import is_daemon_enabled
-    return is_daemon_enabled()
+def _daemon_client(no_daemon: bool) -> Optional[DaemonClient]:
+    """
+    Client for a running daemon (auto-started if needed), or None for direct
+    mode: --no-daemon, CODEDJINN_NO_DAEMON, or the daemon would not start.
+    """
+    if no_daemon or not is_daemon_enabled():
+        return None
+    client = DaemonClient()
+    return client if client.ensure_daemon_running() else None
 
 
-def _get_daemon_client():
-    """Get daemon client (lazy import for performance)."""
-    from codedjinn.daemon.client import DaemonClient
-    return DaemonClient()
+def _report_daemon_fallback(result: Dict[str, Any], verbose: bool) -> None:
+    if verbose:
+        error = result.get("error", "no result")
+        typer.echo(f"[Daemon request failed ({error}); using direct mode]", err=True)
 
 
 # ============================================================================
@@ -88,7 +97,7 @@ def _get_session_context(no_context: bool, verbose: bool) -> Tuple:
     Performance: Session loading is I/O bound, unavoidable.
     Future agents: --no-context flag clears session, otherwise loads previous command.
     """
-    session = Session(session_name="default")
+    session = Session(session_name=SESSION_NAME)
 
     if no_context:
         session.clear()
@@ -99,6 +108,39 @@ def _get_session_context(no_context: bool, verbose: bool) -> Tuple:
         typer.echo(f"[Using context from: {previous_context['command']}]")
 
     return session, previous_context
+
+
+def _direct_setup(no_context: bool, verbose: bool) -> Tuple[MistralAgent, Session, Dict[str, Any]]:
+    """
+    Everything direct mode needs for an agent call. Exits on config errors.
+
+    Returns: (agent, session, inputs) where inputs are the keyword arguments
+    generate_command() and analyze() share: context, previous_context and
+    conversation_history (last N exchanges as chat memory).
+    """
+    agent, context = _setup_agent_and_context()
+    session, previous_context = _get_session_context(no_context, verbose)
+
+    conversation_history = None if no_context else session.get_conversation_history()
+    if conversation_history and verbose:
+        typer.echo(f"[Using conversation history: {len(conversation_history)} previous command(s)]")
+
+    return agent, session, {
+        "context": context,
+        "previous_context": previous_context,
+        "conversation_history": conversation_history,
+    }
+
+
+def _resolve_skill(query: str) -> Tuple[str, Any]:
+    """Split leading /skill tokens off the query. Exits on a malformed skill file."""
+    # Lazy: skills pull in yaml, which only ask needs
+    from codedjinn.skills import resolve_skill, SKILLS_DIR
+    try:
+        return resolve_skill(query, SKILLS_DIR)
+    except ValueError as e:
+        typer.echo(f"Error loading skill: {e}", err=True)
+        raise typer.Exit(1)
 
 
 # ============================================================================
@@ -130,6 +172,97 @@ def _render_tool_calls(tool_calls: list) -> None:
     typer.echo()
 
 
+def _answer(
+    query: str,
+    skill: Any,
+    steps: int,
+    no_context: bool,
+    verbose: bool,
+    no_daemon: bool,
+) -> Dict[str, Any]:
+    """
+    Answer the question via the daemon when possible, else directly.
+
+    Returns analyze()'s shape: {'answer': str, 'tool_calls': list}. The
+    exchange is recorded where it was answered: the daemon keeps its own
+    session, direct mode saves to disk.
+    """
+    client = _daemon_client(no_daemon)
+    if client:
+        ok, result = client.ask(
+            query=query,
+            cwd=str(Path.cwd()),
+            session_name=SESSION_NAME,
+            no_context=no_context,
+            steps=steps,
+            skill=skill,
+        )
+        if ok:
+            return {"answer": result.get("response", ""), "tool_calls": result.get("tool_calls", [])}
+        _report_daemon_fallback(result, verbose)
+
+    agent, session, inputs = _direct_setup(no_context, verbose)
+    try:
+        result = agent.analyze(
+            query,
+            max_steps=steps if steps > 0 else 1,
+            extra_commands=skill.extra_commands if skill else [],
+            skill=skill,
+            **inputs,
+        )
+    except Exception as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+
+    if not no_context:
+        trimmed_answer = trim_output(result.get("answer", ""), max_lines=30, max_chars=2000)
+        session.save(f"ask: {query}", trimmed_answer, 0)
+    return result
+
+
+def _generate(
+    query: str,
+    no_context: bool,
+    verbose: bool,
+    no_daemon: bool,
+) -> Tuple[str, Optional[DaemonClient]]:
+    """
+    Generate the shell command via the daemon when possible, else directly.
+
+    Returns the command and the daemon client that produced it (None when
+    generated directly), so the outcome is persisted where it was generated.
+    """
+    client = _daemon_client(no_daemon)
+    if client:
+        ok, result = client.run(
+            query=query,
+            cwd=str(Path.cwd()),
+            session_name=SESSION_NAME,
+            no_context=no_context,
+        )
+        if ok and result.get("command"):
+            return result["command"], client
+        _report_daemon_fallback(result, verbose)
+
+    agent, _, inputs = _direct_setup(no_context, verbose)
+    try:
+        return agent.generate_command(query, **inputs), None
+    except Exception as e:
+        typer.echo(f"Error generating command: {e}", err=True)
+        raise typer.Exit(1)
+
+
+def _persist(command: str, output: str, exit_code: int, client: Optional[DaemonClient]) -> None:
+    """
+    Save the executed command as context for the next invocation: in the
+    daemon that generated it, or on disk when it was generated directly or
+    the daemon has gone away since.
+    """
+    trimmed_output = trim_output(output, max_lines=30, max_chars=2000)
+    if client is None or not client.save_session(SESSION_NAME, command, trimmed_output, exit_code):
+        Session(session_name=SESSION_NAME).save(command, trimmed_output, exit_code)
+
+
 @app.command()
 def ask(
     query: str = typer.Argument(..., help="Question about previous command output"),
@@ -152,73 +285,18 @@ def ask(
     Skill directives (leading /skill tokens):
         code-djinn ask "/search where is the auth middleware?"
     """
-    from codedjinn.skills import resolve_skill, SKILLS_DIR
-    query, skill = resolve_skill(query, SKILLS_DIR)
-    extra_commands = skill.extra_commands if skill else []
+    query, skill = _resolve_skill(query)
     # steps=0 means fast single-shot ask. Skills can raise that budget, while
     # an explicit --steps/--step value always wins over the skill default.
     effective_steps = steps if steps > 0 else (skill.steps if skill else 0)
     if verbose and skill:
-        typer.echo(f"[skill: {skill.name} - steps={skill.steps}, extra_commands={extra_commands}]", err=True)
+        typer.echo(f"[skill: {skill.name} - steps={skill.steps}, extra_commands={skill.extra_commands}]", err=True)
 
-    # Try daemon mode first (faster if available)
-    if _should_use_daemon() and not no_daemon:
-        client = _get_daemon_client()
-        if client.ensure_daemon_running():
-            success, result = client.ask(
-                query=query,
-                cwd=str(Path.cwd()),
-                session_name="default",
-                no_context=no_context,
-                steps=effective_steps,
-                skill=skill,
-            )
-            if success:
-                if verbose:
-                    _render_tool_calls(result.get("tool_calls", []))
+    result = _answer(query, skill, effective_steps, no_context, verbose, no_daemon)
 
-                # Display the answer
-                answer = result.get("response", "")
-                typer.echo(answer)
-                return
-            # Fall through to direct mode on error
-
-    # Direct mode (fallback)
-    agent, context = _setup_agent_and_context()
-    session, previous_context = _get_session_context(no_context, verbose)
-
-    # Load conversation history (last N exchanges as chat memory)
-    conversation_history = None
-    if not no_context and session:
-        conversation_history = session.get_conversation_history()
-        if conversation_history and verbose:
-            typer.echo(f"[Using conversation history: {len(conversation_history)} previous command(s)]")
-
-    try:
-        result = agent.analyze(
-            query,
-            context,
-            previous_context=previous_context,
-            max_steps=effective_steps if effective_steps > 0 else 1,
-            conversation_history=conversation_history,
-            extra_commands=extra_commands,
-            skill=skill,
-        )
-
-        if verbose:
-            _render_tool_calls(result.get("tool_calls", []))
-
-        # Display the answer
-        answer = result.get("answer", "")
-        typer.echo(answer)
-
-        # Save ask result to session for continuity
-        if not no_context:
-            trimmed_answer = trim_output(answer, max_lines=30, max_chars=2000)
-            session.save(f"ask: {query}", trimmed_answer, 0)
-    except Exception as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1)
+    if verbose:
+        _render_tool_calls(result.get("tool_calls", []))
+    typer.echo(result.get("answer", ""))
 
 
 @app.command()
@@ -245,55 +323,14 @@ def run(
 
     # Handle --add-context flag (add files before running)
     if add_context:
-        from codedjinn.context.sources.files import get_file_context_manager, parse_duration
         files = [f.strip() for f in add_context.split(",")]
-        manager = get_file_context_manager()
-        result = manager.add_files(files, parse_duration("10m"))
-        if result['added'] and verbose:
-            typer.echo(f"[Added {len(result['added'])} file(s) to context]")
-        if result['errors']:
-            for err in result['errors']:
-                typer.echo(f"[Context error: {err}]", err=True)
+        added = get_file_context_manager().add_files(files, parse_duration("10m"))
+        if added['added'] and verbose:
+            typer.echo(f"[Added {len(added['added'])} file(s) to context]")
+        for err in added['errors']:
+            typer.echo(f"[Context error: {err}]", err=True)
 
-    cwd = Path.cwd()
-    command = None
-
-    # Try daemon mode first (faster if available)
-    if _should_use_daemon() and not no_daemon:
-        client = _get_daemon_client()
-        if client.ensure_daemon_running():
-            success, result = client.run(
-                query=query,
-                cwd=str(cwd),
-                session_name="default",
-                no_context=no_context,
-                verbose=verbose,
-            )
-            if success:
-                command = result.get("command")
-                # Use daemon for session later
-    
-    # Fallback to direct mode if daemon didn't work
-    if command is None:
-        agent, context = _setup_agent_and_context()
-        session, previous_context = _get_session_context(no_context, verbose)
-
-        # Load conversation history (last N exchanges as chat memory)
-        conversation_history = None
-        if not no_context and session:
-            conversation_history = session.get_conversation_history()
-            if conversation_history and verbose:
-                typer.echo(f"[Using conversation history: {len(conversation_history)} previous command(s)]")
-
-        try:
-            command = agent.generate_command(
-                query, context,
-                previous_context=previous_context,
-                conversation_history=conversation_history,
-            )
-        except Exception as e:
-            typer.echo(f"Error generating command: {e}", err=True)
-            raise typer.Exit(1)
+    command, client = _generate(query, no_context, verbose, no_daemon)
 
     # Echo command unless configured to stay silent
     if not silent:
@@ -305,25 +342,11 @@ def run(
         raise typer.Exit(1)
 
     # Execute and capture output (performance: streams to terminal in real-time)
-    exit_code, output = execute_command(command, cwd=cwd)
+    exit_code, output = execute_command(command, cwd=Path.cwd())
 
     # Save to session for next command
     if not no_context:
-        trimmed_output = trim_output(output, max_lines=30, max_chars=2000)
-        
-        # Try to save via daemon if available
-        if _should_use_daemon() and not no_daemon:
-            client = _get_daemon_client()
-            client.save_session(
-                session_name="default",
-                command=command,
-                output=trimmed_output,
-                exit_code=exit_code,
-            )
-        else:
-            # Direct mode: save to disk
-            session = Session(session_name="default")
-            session.save(command, trimmed_output, exit_code)
+        _persist(command, output, exit_code, client)
 
     # Exit with command's actual exit code (preserves shell semantics)
     raise typer.Exit(exit_code)
@@ -373,8 +396,6 @@ def daemon(
         status  - Show daemon status
         restart - Restart daemon
     """
-    from codedjinn.daemon.client import DaemonClient, get_pid_path
-    
     client = DaemonClient()
     
     if action == "start":
@@ -413,7 +434,6 @@ def daemon(
         if client.is_daemon_running():
             typer.echo("Stopping daemon...")
             client.shutdown()
-            import time
             time.sleep(0.5)
         typer.echo("Starting daemon...")
         if client.ensure_daemon_running(auto_start=True):
@@ -455,10 +475,10 @@ def context(
     handle_context(action, files=files, duration=duration)
 
 
-def run() -> None:
+def main() -> None:
     """Entry point for console script mapping."""
     app()
 
 
 if __name__ == "__main__":
-    run()
+    main()

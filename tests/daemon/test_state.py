@@ -81,33 +81,33 @@ class TestDaemonState:
         assert stats["uptime_seconds"] >= 0
     
     def test_context_cache_ttl(self, state):
-        """Test that context cache respects TTL."""
-        # Set a very short TTL for testing
+        """Context is built once per cache miss and reused until the TTL expires."""
         state.context_ttl = 0.1  # 100ms
         
-        with patch("codedjinn.context.contextualiser.contextualise") as mock_ctx:
-            mock_result = MagicMock()
-            mock_result.session_context = None
-            mock_result._session_xml = None
-            mock_ctx.return_value = mock_result
+        with patch("codedjinn.daemon.state.contextualise") as mock_ctx:
+            mock_ctx.return_value = MagicMock()
             
-            # First call - cache miss
             state.get_context("/tmp", "Linux", "bash")
-            assert mock_ctx.call_count >= 1
+            assert mock_ctx.call_count == 1
             
-            first_count = mock_ctx.call_count
-            
-            # Second call - cache hit
             state.get_context("/tmp", "Linux", "bash")
-            # May call once for the non-session cached version
+            assert mock_ctx.call_count == 1
             
-            # Wait for TTL to expire
             time.sleep(0.15)
-            
-            # Third call - cache miss (expired)
-            mock_ctx.reset_mock()
             state.get_context("/tmp", "Linux", "bash")
-            assert mock_ctx.call_count >= 1
+            assert mock_ctx.call_count == 2
+    
+    def test_context_hits_are_per_request_copies(self, state):
+        """Session context of one request never leaks into another's result."""
+        with patch("codedjinn.daemon.state.contextualise") as mock_ctx:
+            mock_ctx.return_value = MagicMock(session_context=None)
+            
+            first = state.get_context("/tmp", "Linux", "bash", session_context={"command": "a"})
+            second = state.get_context("/tmp", "Linux", "bash", session_context={"command": "b"})
+            
+            assert first is not second
+            assert first.session_context == {"command": "a"}
+            assert second.session_context == {"command": "b"}
     
     def test_clear_context_cache(self, state):
         """Test clearing context cache."""
@@ -116,3 +116,54 @@ class TestDaemonState:
         
         state.clear_context_cache()
         assert len(state.context_cache) == 0
+
+
+class TestSessionPersistence:
+    """Daemon and direct mode share one on-disk session format."""
+
+    @pytest.fixture
+    def make_state(self):
+        def make():
+            with patch("mistralai.Mistral"):
+                from codedjinn.daemon.state import DaemonState
+                return DaemonState({"llm_provider": "mistralai", "mistral_api_key": "test-api-key"})
+        return make
+
+    def test_daemon_history_loads_in_direct_mode(self, make_state):
+        from codedjinn.core.session import Session
+
+        state = make_state()
+        long_output = "y" * 1500
+        state.save_session("default", "ls", long_output, 0)
+        state.save_session("default", "pwd", "/tmp", 1)
+        state.persist_sessions()
+
+        session = Session("default")
+        history = session.load_history()
+        assert [ex.command for ex in history] == ["ls", "pwd"]
+        assert history[0].output == long_output
+        assert all(ex.timestamp for ex in history)
+        assert session.load_previous().exit_code == 1
+
+    def test_daemon_loads_direct_mode_history(self, make_state):
+        from codedjinn.core.session import Session
+
+        Session("default").save("ls", "a\nb", 0)
+
+        state = make_state()
+
+        assert state.get_session("default") == {"command": "ls", "output": "a\nb", "exit_code": 0}
+        assert state.get_conversation_history("default") == [
+            {"command": "ls", "output": "a\nb", "exit_code": 0}
+        ]
+
+    def test_clear_session_removes_disk_files(self, make_state):
+        from codedjinn.core.session import Session
+
+        Session("default").save("ls", "a", 0)
+        state = make_state()
+
+        state.clear_session("default")
+
+        assert Session("default").load_previous() is None
+        assert Session("default").load_history() == []

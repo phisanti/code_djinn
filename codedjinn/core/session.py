@@ -15,6 +15,10 @@ class CommandHistory:
     timestamp: str
     exit_code: int
 
+    def as_prompt_context(self) -> dict:
+        """Dict with 'command', 'output', 'exit_code' keys for prompt building."""
+        return {'command': self.command, 'output': self.output, 'exit_code': self.exit_code}
+
 
 @dataclass
 class CommandExchange:
@@ -23,6 +27,22 @@ class CommandExchange:
     output: str
     exit_code: int
     timestamp: str
+
+
+def history_for_prompt(exchanges: list[CommandExchange]) -> Optional[list[dict]]:
+    """
+    Format conversation history for prompts.
+
+    Returns:
+        List of dicts with 'command', 'output', 'exit_code' keys, or None if no history.
+        Output is trimmed to 200 chars to maintain token budget.
+    """
+    if not exchanges:
+        return None
+    return [
+        {'command': ex.command, 'output': ex.output[:200], 'exit_code': ex.exit_code}
+        for ex in exchanges
+    ]
 
 
 class Session:
@@ -79,9 +99,10 @@ class Session:
 
     def save(self, command: str, output: str, exit_code: int):
         """
-        Save command execution to session file.
+        Save command execution to session files.
 
-        Overwrites previous command (only keeps most recent) and adds to conversation history.
+        Overwrites the previous command (only keeps most recent) and appends
+        to the conversation history.
 
         Args:
             command: The shell command that was executed
@@ -89,52 +110,27 @@ class Session:
             exit_code: The command's exit code (0 = success)
         """
         timestamp = datetime.now().isoformat()
-        
-        # Save as last command (overwrites previous)
-        history = CommandHistory(
-            command=command,
-            output=output,
-            timestamp=timestamp,
-            exit_code=exit_code
+        self.write(
+            CommandHistory(command=command, output=output, timestamp=timestamp, exit_code=exit_code),
+            self.load_history() + [
+                CommandExchange(command=command, output=output, exit_code=exit_code, timestamp=timestamp)
+            ],
         )
 
+    def write(self, previous: CommandHistory, history: list[CommandExchange]):
+        """
+        Write the last command and the newest MAX_HISTORY_EXCHANGES exchanges.
+
+        This defines the on-disk format; the daemon persists its in-memory
+        sessions through it so either mode can read what the other wrote.
+        """
         with open(self.session_file, 'w') as f:
-            json.dump(asdict(history), f, indent=2)
-        
-        # Add to conversation history (keeps last N exchanges)
-        self.add_to_history(command, output, exit_code)
+            json.dump(asdict(previous), f, indent=2)
 
-    def add_to_history(self, command: str, output: str, exit_code: int):
-        """
-        Add a command execution to conversation history.
-
-        Keeps the last MAX_HISTORY_EXCHANGES exchanges, trimming oldest if needed.
-
-        Args:
-            command: The shell command that was executed
-            output: The command's stdout + stderr output
-            exit_code: The command's exit code
-        """
-        exchanges = self.load_history()
-        
-        # Add new exchange
-        exchange = CommandExchange(
-            command=command,
-            output=output,
-            exit_code=exit_code,
-            timestamp=datetime.now().isoformat()
-        )
-        exchanges.append(exchange)
-        
-        # Trim to MAX_HISTORY_EXCHANGES
-        if len(exchanges) > self.MAX_HISTORY_EXCHANGES:
-            exchanges = exchanges[-self.MAX_HISTORY_EXCHANGES:]
-        
-        # Save
         with open(self.history_file, 'w') as f:
-            json.dump([asdict(ex) for ex in exchanges], f, indent=2)
+            json.dump([asdict(ex) for ex in history[-self.MAX_HISTORY_EXCHANGES:]], f, indent=2)
 
-    def load_history(self) -> list:
+    def load_history(self) -> list[CommandExchange]:
         """
         Load conversation history.
 
@@ -153,25 +149,8 @@ class Session:
             return []
 
     def get_conversation_history(self) -> Optional[list[dict]]:
-        """
-        Get conversation history formatted for prompts.
-
-        Returns:
-            List of dicts with 'command', 'output', 'exit_code' keys, or None if no history.
-            Output is trimmed to 200 chars to maintain token budget.
-        """
-        exchanges = self.load_history()
-        if not exchanges:
-            return None
-        
-        return [
-            {
-                'command': ex.command,
-                'output': ex.output[:200] if len(ex.output) > 200 else ex.output,
-                'exit_code': ex.exit_code
-            }
-            for ex in exchanges
-        ]
+        """Get conversation history formatted for prompts (see history_for_prompt)."""
+        return history_for_prompt(self.load_history())
 
     def clear(self):
         """Clear session history (start fresh)."""
@@ -188,11 +167,4 @@ class Session:
             Dict with 'command', 'output', 'exit_code' keys, or None
         """
         prev = self.load_previous()
-        if prev is None:
-            return None
-
-        return {
-            'command': prev.command,
-            'output': prev.output,
-            'exit_code': prev.exit_code
-        }
+        return prev.as_prompt_context() if prev else None

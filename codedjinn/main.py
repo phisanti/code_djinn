@@ -6,7 +6,7 @@ This delegates to the UI layer in codedjinn.ui.cli to keep the
 console script mapping stable while we migrate to Agno.
 """
 
-from codedjinn.ui.cli import run as code_djinn
+from codedjinn.ui.cli import main as code_djinn
 
 
 if __name__ == "__main__":

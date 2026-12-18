@@ -31,7 +31,7 @@ class TestSessionConversationHistory:
         session.session_file = tmp_path / "test.json"
         session.history_file = tmp_path / "test_history.json"
         
-        session.add_to_history("ls -la", "file1.txt\nfile2.txt", 0)
+        session.save("ls -la", "file1.txt\nfile2.txt", 0)
         
         # Verify file created
         assert session.history_file.exists()
@@ -50,9 +50,9 @@ class TestSessionConversationHistory:
         session.history_file = tmp_path / "test_history.json"
         
         # Add 3 exchanges
-        session.add_to_history("cmd1", "output1", 0)
-        session.add_to_history("cmd2", "output2", 0)
-        session.add_to_history("cmd3", "output3", 0)
+        session.save("cmd1", "output1", 0)
+        session.save("cmd2", "output2", 0)
+        session.save("cmd3", "output3", 0)
         
         exchanges = session.load_history()
         assert len(exchanges) == 3
@@ -69,7 +69,7 @@ class TestSessionConversationHistory:
         
         # Add 5 exchanges (more than max)
         for i in range(5):
-            session.add_to_history(f"cmd{i}", f"output{i}", 0)
+            session.save(f"cmd{i}", f"output{i}", 0)
         
         exchanges = session.load_history()
         # Should only keep last 3
@@ -104,8 +104,8 @@ class TestSessionConversationHistory:
         session.session_dir = tmp_path
         session.history_file = tmp_path / "test_history.json"
         
-        session.add_to_history("cmd1", "short output", 0)
-        session.add_to_history("cmd2", "x" * 300, 0)  # Long output
+        session.save("cmd1", "short output", 0)
+        session.save("cmd2", "x" * 300, 0)  # Long output
         
         history = session.get_conversation_history()
         
@@ -157,7 +157,7 @@ class TestSessionConversationHistory:
         
         # Create both files
         session.save("cmd1", "output1", 0)
-        session.add_to_history("cmd2", "output2", 0)
+        session.save("cmd2", "output2", 0)
         
         assert session.session_file.exists()
         assert session.history_file.exists()
@@ -381,7 +381,7 @@ class TestEdgeCases:
         session.history_file = tmp_path / "test_history.json"
         
         # Add exchange with special characters
-        session.add_to_history(
+        session.save(
             'grep "error" log.txt | wc -l',
             'Error: $100 & <failure>',
             0
@@ -398,7 +398,7 @@ class TestEdgeCases:
         session.history_file = tmp_path / "test_history.json"
         
         long_output = "x" * 10000  # 10KB
-        session.add_to_history("cmd", long_output, 0)
+        session.save("cmd", long_output, 0)
         
         exchanges = session.load_history()
         assert exchanges[0].output == long_output  # Stored in full

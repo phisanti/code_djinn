@@ -128,3 +128,19 @@ class TestResponseSerialization:
         
         assert request_obj["command"] == "run"
         assert response_obj["status"] == "ok"
+
+
+class TestFraming:
+    """Each message is exactly one newline-terminated line."""
+
+    def test_messages_are_single_lines(self):
+        request = serialize_request(command="run", query="line one\nline two\n")
+        response = serialize_response("ok", result={"output": "a\nb\n"})
+
+        for message in (request, response):
+            assert message.endswith(b"\n")
+            assert message.count(b"\n") == 1
+
+    def test_framed_request_roundtrips(self):
+        data = serialize_request(command="ask", query="why\nnot?")
+        assert deserialize_request(data)["query"] == "why\nnot?"
