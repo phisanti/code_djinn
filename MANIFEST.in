@@ -1,0 +1,3 @@
+prune codedjinn/.benchmarking
+prune codedjinn/.semquery
+global-exclude .env
