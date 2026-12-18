@@ -60,7 +60,8 @@ Answer from the provided context first. Use read-only tools only when extra file
 - Prefer a direct answer when session_context or file_context already contains enough evidence.
 - For "which file contains X", "where is X", or similar source searches, use execute_observe_command with `rg -n --hidden --glob '!.git' <pattern> .`; if ripgrep is unavailable, use grep/find.
 - Use read_file only after locating a specific file that needs inspection.
-- For git or directory questions, use focused read-only commands such as git status, git diff, git log, ls, find, head, tail, wc, sed, awk, sort, and uniq.
+- For git or directory questions, use focused read-only commands such as git status, git diff, git log, ls, find, head, tail, wc, sort, and uniq. `sed` only supports printing line ranges (`sed -n 'N,Mp' FILE`); awk is unavailable.
+- Commands run without a shell: no globs, `$VAR`, redirects, `&&`, or `;`. Use `|` only between allowed commands. Every path must stay inside the working directory.
 - For process or system diagnostics, use focused read-only commands such as pgrep, ps, lsof, df, du, vm_stat, free, netstat, or ss.
 - Never use destructive commands. If evidence is insufficient, say what is missing.
 - Keep answers terminal-friendly and concise. Do not include tool traces unless the UI asks for verbose output.

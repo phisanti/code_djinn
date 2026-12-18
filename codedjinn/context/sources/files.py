@@ -7,12 +7,13 @@ metadata on disk, with content read on-demand (or cached in daemon).
 Storage: ~/.local/share/codedjinn/context/files.json
 """
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 import json
-import time
 import os
+import re
+import time
 
 
 @dataclass
@@ -261,10 +262,10 @@ class FileContextManager:
         Returns:
             FileContext with files (content empty)
         """
-        metadata = self._load_metadata()
-        metadata = self._remove_expired(metadata)
-        # Persist the cleanup
-        self._save_metadata(metadata)
+        stored = self._load_metadata()
+        metadata = self._remove_expired(stored)
+        if len(metadata) != len(stored):
+            self._save_metadata(metadata)
         return self._build_context(metadata)
 
     def get_context_with_content(self) -> FileContext:
@@ -304,8 +305,10 @@ class FileContextManager:
 
     def _save_metadata(self, files: List[Dict[str, Any]]) -> None:
         """Save metadata to disk."""
-        with open(self.storage_file, 'w') as f:
+        tmp_file = self.storage_file.with_suffix('.json.tmp')
+        with open(tmp_file, 'w') as f:
             json.dump({'files': files, 'version': 1}, f, indent=2)
+        os.replace(tmp_file, self.storage_file)
 
     def _remove_expired(self, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Remove expired files from list."""
@@ -389,7 +392,6 @@ def parse_duration(duration_str: str) -> int:
     Returns:
         Duration in seconds (default: 600 = 10 minutes)
     """
-    import re
     duration_str = duration_str.lower().strip()
 
     match = re.match(r'^(\d+)\s*(m|min|h|hr|hour|d|day)s?$', duration_str)

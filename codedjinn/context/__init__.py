@@ -15,10 +15,7 @@ from codedjinn.context.parser import (
     simple_xml_tag,
 )
 from codedjinn.context.step_budget import (
-    init_session_state_for_steps,
-    advance_step_budget,
     normalize_max_steps,
-    refresh_step_context,
 )
 
 # Re-exports from sources/ (advanced usage)
@@ -104,10 +101,7 @@ __all__ = [
     "simple_xml_tag",
 
     # Step budget
-    "init_session_state_for_steps",
-    "advance_step_budget",
     "normalize_max_steps",
-    "refresh_step_context",
 
     # Advanced (sources)
     "get_project_detector",
