@@ -3,17 +3,7 @@ from pathlib import Path
 
 import yaml
 
-# Registry of commands skills can unlock for ObserveExecutor beyond the baseline
-# SAFE_COMMANDS allowlist. Key = name used in SKILL.md extra_commands list.
-# Value = regex matched against command.strip().lower(). Unknown names in a
-# skill file raise ValueError at load time; unknown names passed to
-# ObserveExecutor.__init__ are silently ignored (validated upstream by loader).
-EXTRA_COMMANDS_REGISTRY: dict[str, str] = {
-    "rg": r"^rg\s+",
-    "fd": r"^fd\s+",
-    "bat": r"^bat\s+",
-    "jq": r"^jq\s+",
-}
+from codedjinn.tools.observe_executor import EXTRA_COMMANDS_REGISTRY
 
 SKILL_FILENAME = "SKILL.md"
 

@@ -4,13 +4,16 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from codedjinn.tools.sensitive_paths import is_sensitive_path
+
 
 class AskToolExecutor:
     """Execute tools available in ask mode (read_file only).
     
     Ask mode supports read-only operations for gathering context
-    during multi-step reasoning. This class ensures all file reads
-    are safe and constrained.
+    during multi-step reasoning. Reads are confined to the working
+    directory tree and never touch secret locations, because file
+    content is sent to the model provider.
     """
     
     # Maximum file size to read (50KB)
@@ -28,7 +31,7 @@ class AskToolExecutor:
         """Safely read file content.
         
         Args:
-            path: Path to file (relative or absolute, supports ~/ for home)
+            path: Path to file inside cwd (relative, absolute, or ~/...)
             
         Returns:
             File content as string, or error message if read fails
@@ -41,11 +44,11 @@ class AskToolExecutor:
         """
         # Validate path length (prevent DoS)
         if not path or len(path) > 500:
-            return f"Error: Invalid path - path too long or empty"
+            return "Error: Invalid path - path too long or empty"
         
         # Validate path safety first
         if not self.is_path_safe(path):
-            return f"Error: Cannot read file - path is outside allowed directories: {path}"
+            return f"Error: Cannot read file - path is outside the working directory or protected: {path}"
         
         # Resolve the path
         try:
@@ -72,52 +75,39 @@ class AskToolExecutor:
             return f"Error: Cannot read file - {str(e)}"
     
     def is_path_safe(self, path: str) -> bool:
-        """Prevent path traversal attacks.
-        
-        Allows:
-        - Relative paths within cwd (./file.py, ./src/main.py)
-        - Home directory paths (~/.../file.txt)
-        
-        Denies:
-        - Absolute paths outside cwd and home (/, /etc, /var)
-        - Traversal attempts (../../etc/passwd)
-        - System directories
-        
+        """Return whether a path may be read in ask mode.
+
+        Allows files inside the working directory tree, after resolving
+        symlinks, unless the path names a secret location (see
+        ``is_sensitive_path``). Everything else is denied: absolute paths
+        outside cwd, the rest of $HOME, ``..`` traversal, and links that
+        escape the tree.
+
         Args:
-            path: Path to validate
-            
+            path: Path to validate (relative, absolute, or ~/...)
+
         Returns:
             True if path is safe to read, False otherwise
-            
+
         Examples:
             >>> executor = AskToolExecutor('/Users/santiago/projects/code_djinn')
             >>> executor.is_path_safe('./codedjinn/main.py')
             True
             >>> executor.is_path_safe('../../etc/passwd')
             False
-            >>> executor.is_path_safe('/etc/passwd')
+            >>> executor.is_path_safe('~/.ssh/id_rsa')
             False
         """
+        candidate = Path(self.cwd) / Path(path).expanduser()
         try:
-            full_path = self._resolve_path(path)
-        except Exception:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
             return False
-        
-        allowed_roots = [
-            Path(self.cwd).resolve(),
-            Path.home().resolve(),
-        ]
-        
-        # Check if path is under one of the allowed roots
-        for root in allowed_roots:
-            try:
-                full_path.relative_to(root)
-                return True
-            except ValueError:
-                continue
-        
-        return False
-    
+        return (
+            resolved.is_relative_to(Path(self.cwd).resolve())
+            and not is_sensitive_path(candidate)
+        )
+
     def is_file_readable(self, path: str) -> dict:
         """Check if file is readable and safe to read.
         
@@ -178,24 +168,5 @@ class AskToolExecutor:
         }
     
     def _resolve_path(self, path: str) -> Path:
-        """Resolve a path, handling ~/ and relative paths.
-        
-        Args:
-            path: Path to resolve (relative, absolute, or ~/...)
-            
-        Returns:
-            Resolved Path object
-            
-        Raises:
-            ValueError: If path cannot be resolved
-        """
-        # Expand home directory
-        expanded = Path(path).expanduser()
-        
-        # If it's an absolute path, use it directly
-        if expanded.is_absolute():
-            return expanded.resolve()
-        
-        # Otherwise, treat as relative to cwd
-        full_path = Path(self.cwd) / expanded
-        return full_path.resolve()
+        """Resolve a relative, absolute, or ~/ path against cwd, following symlinks."""
+        return (Path(self.cwd) / Path(path).expanduser()).resolve()
